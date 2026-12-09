@@ -1,0 +1,25 @@
+name: Daily NSE Breakout Screener
+
+on:
+  schedule:
+    # 10:05 UTC = 3:35 PM IST (Monday to Friday, right after NSE market close)
+    - cron: '5 10 * * 1-5'
+  workflow_dispatch: # Allows manual 1-click testing anytime
+
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run NSE Screener & Notify Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python nse_screener.py
