@@ -7,20 +7,21 @@ import urllib.parse
 import urllib.request
 
 # ================= CONFIG (Tweak thresholds here) =================
-MIN_MCAP_CR       = 10_000   # ₹10,000 Cr+ (~Large & Mid Cap; use 20_000 for stricter)
-MIN_ROCE          = 15.0     # % (change to 20.0 for stricter)
-MIN_ROE           = 15.0     # % (change to 20.0 for stricter)
-MIN_CFO_EBITDA    = 70.0     # % (change to 80.0 for stricter)
-MAX_DEBT_EQ       = 0.5      # Ratio (0.5 = 50%)
-DIST_52W_MIN      = -5.0     # % from 52-week high
-DIST_52W_MAX      = 5.0      # % from 52-week high
-DIST_50DMA_MIN    = 0.0      # % above 50-DMA
-DIST_50DMA_MAX    = 10.0     # % above 50-DMA
-RSI_DAILY_MIN     = 50.0
-RSI_DAILY_MAX     = 68.0
-RSI_WEEKLY_MAX    = 75.0
-MIN_VOL_MULT      = 1.5      # Primary breakout volume target (1.5x to 2.0x)
-FALLBACK_VOL_MULT = 1.0      # Quiet-day fallback if 0 stocks hit MIN_VOL_MULT
+MIN_MCAP_CR        = 10_000   # ₹10,000 Cr+ (~Large & Mid Cap; use 20_000 for stricter)
+MIN_ROCE           = 15.0     # % (change to 20.0 for stricter)
+MIN_ROE            = 15.0     # % (change to 20.0 for stricter)
+MIN_CFO_EBITDA     = 70.0     # % (change to 80.0 for stricter)
+MAX_DEBT_EQ        = 0.5      # Ratio (0.5 = 50%)
+DIST_52W_MIN       = -5.0     # % from 52-week high
+DIST_52W_MAX       = 5.0      # % from 52-week high
+DIST_50DMA_MIN     = 0.0      # % above 50-DMA
+DIST_50DMA_MAX     = 10.0     # % above 50-DMA
+RSI_DAILY_MIN      = 50.0
+RSI_DAILY_MAX      = 68.0
+RSI_WEEKLY_MAX     = 75.0
+MIN_VOL_MULT       = 1.5      # Priority 1: Breakout volume target (1.5x+)
+FALLBACK_VOL_MULT  = 1.0      # Priority 2: Coiled volume watchlist (1.0x to 1.49x)
+WATCHLIST_VOL_MULT = 0.0      # Priority 3: Low-volume fallback if P1 & P2 are both empty
 # ==================================================================
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -119,21 +120,19 @@ def fetch_yahoo_history(symbol, range_str="2mo"):
     return closes, volumes
 
 
-def format_telegram_report(title, rows, nifty_3m):
-    header = (
-        f"<b>{html.escape(title)}</b>\n"
-        f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b> | Matches: <b>{len(rows)}</b>\n"
-    )
-    body = []
+def format_stock_lines(rows):
+    if not rows:
+        return "\n• <i>None today</i>"
+    lines = []
     for r in rows:
         sym = html.escape(r["Symbol"])
         sec = html.escape(r["Sector"])
-        body.append(
+        lines.append(
             f"\n• <b>{sym}</b> (₹{r['Price']}) — <i>{sec}</i>\n"
             f"  Vol: <b>{r['Vol_vs_20D']}x</b> | 52W: {r['52W_Dist%']}% | 50DMA: +{r['50DMA%']}%\n"
             f"  RSI(D/W): {r['RSI_14D']}/{r['RSI_W']} | ROCE: {r['ROCE%']}% | 3M: +{r['3M_Ret%']}%"
         )
-    return header + "".join(body)
+    return "".join(lines)
 
 
 def run_screener():
@@ -217,14 +216,18 @@ def run_screener():
 
     print(f"2/3 {len(shortlist)} stocks passed initial checks. Checking Nifty RS + 20D volume...")
     if not shortlist:
-        send_telegram("📊 <b>NSE Daily Screener</b>\n0 stocks passed fundamental &amp; trend filters today.")
+        send_telegram(
+            "📊 <b>NSE Daily Screener Report</b>\n\n"
+            "⚠️ <b>Market Advisory:</b> No high-conviction entry points are available today. "
+            "Zero stocks met the baseline fundamental, trend, and sector relative strength criteria."
+        )
         return
 
     nifty_closes, _ = fetch_yahoo_history("^NSEI", range_str="4mo")
     lookback_idx = -63 if len(nifty_closes) >= 63 else 0
     nifty_3m = ((nifty_closes[-1] / nifty_closes[lookback_idx]) - 1) * 100
 
-    breakout_rows, fallback_rows = [], []
+    p1_rows, p2_rows, p3_rows = [], [], []
     for r in shortlist:
         if r["Perf.3M"] <= nifty_3m:
             continue
@@ -239,6 +242,7 @@ def run_screener():
             vol_ratio = today_vol / avg_20d_vol if avg_20d_vol > 0 else 0
 
             entry = {
+                "Priority": "",
                 "Symbol": sym,
                 "Sector": r.get("sector") or "Unknown",
                 "Price": round(r["close"], 2),
@@ -255,34 +259,63 @@ def run_screener():
                 "3M_Ret%": round(r["Perf.3M"], 1),
                 "Nifty_3M%": round(nifty_3m, 1),
             }
+
             if vol_ratio >= MIN_VOL_MULT:
-                breakout_rows.append(entry)
-            if vol_ratio >= FALLBACK_VOL_MULT:
-                fallback_rows.append(entry)
+                entry["Priority"] = f"P1 ({MIN_VOL_MULT}x+)"
+                p1_rows.append(entry)
+            elif vol_ratio >= FALLBACK_VOL_MULT:
+                entry["Priority"] = f"P2 ({FALLBACK_VOL_MULT}x-{MIN_VOL_MULT}x)"
+                p2_rows.append(entry)
+            elif vol_ratio >= WATCHLIST_VOL_MULT:
+                entry["Priority"] = f"P3 ({WATCHLIST_VOL_MULT}x+)"
+                p3_rows.append(entry)
         except Exception:
             continue
 
-    print(f"3/3 Done! Nifty 50 3M Return: {nifty_3m:.1f}%")
+    p1_rows.sort(key=lambda x: x["Vol_vs_20D"], reverse=True)
+    p2_rows.sort(key=lambda x: x["Vol_vs_20D"], reverse=True)
+    p3_rows.sort(key=lambda x: x["Vol_vs_20D"], reverse=True)
 
-    if breakout_rows:
-        final_rows = sorted(breakout_rows, key=lambda x: x["Vol_vs_20D"], reverse=True)
-        out_file = "nse_breakout_picks.csv"
-        msg = format_telegram_report(f"🚀 NSE Breakout Picks (Vol >= {MIN_VOL_MULT}x)", final_rows, nifty_3m)
-    elif fallback_rows:
-        final_rows = sorted(fallback_rows, key=lambda x: x["Vol_vs_20D"], reverse=True)
-        out_file = "nse_watchlist_picks.csv"
-        msg = format_telegram_report(f"👀 Quiet-Day Watchlist (Vol >= {FALLBACK_VOL_MULT}x)", final_rows, nifty_3m)
+    print(
+        f"3/3 Done! Nifty 50 3M Return: {nifty_3m:.1f}% | "
+        f"P1: {len(p1_rows)}, P2: {len(p2_rows)}, P3: {len(p3_rows)}"
+    )
+
+    if p1_rows or p2_rows:
+        msg = (
+            f"📊 <b>NSE Daily Screener Report</b>\n"
+            f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n\n"
+            f"🚀 <b>PRIORITY 1: Breakout Picks (Vol ≥ {MIN_VOL_MULT}x)</b> [{len(p1_rows)}]"
+            f"{format_stock_lines(p1_rows)}\n\n"
+            f"👀 <b>PRIORITY 2: Coiled Watchlist (Vol {FALLBACK_VOL_MULT}x – {MIN_VOL_MULT - 0.01:.2f}x)</b> [{len(p2_rows)}]"
+            f"{format_stock_lines(p2_rows)}"
+        )
+        export_rows = p1_rows + p2_rows
+    elif p3_rows:
+        msg = (
+            f"📊 <b>NSE Daily Screener Report</b>\n"
+            f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n\n"
+            f"⚠️ <b>Market Advisory:</b> No high-conviction entry points with institutional volume "
+            f"confirmation (≥ {FALLBACK_VOL_MULT}x) are present today. Capital preservation is advised; "
+            f"avoid initiating positions without volume expansion.\n\n"
+            f"📋 <b>PRIORITY 3: Low-Volume Watchlist (Vol ≥ {WATCHLIST_VOL_MULT}x)</b> [{len(p3_rows)}]\n"
+            f"<i>Passed all 11 fundamental, trend &amp; RS criteria — monitor for future breakout volume:</i>"
+            f"{format_stock_lines(p3_rows)}"
+        )
+        export_rows = p3_rows
     else:
         send_telegram(
-            f"📊 <b>NSE Daily Screener</b>\nNifty 3M: {nifty_3m:.1f}%\n"
-            f"0 stocks met the {FALLBACK_VOL_MULT}x volume threshold today."
+            f"📊 <b>NSE Daily Screener Report</b>\n"
+            f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n\n"
+            f"⚠️ <b>Market Advisory:</b> No high-conviction entry points are available today. "
+            f"Zero stocks met the baseline fundamental, trend, and relative strength criteria."
         )
         return
 
-    with open(out_file, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(final_rows[0].keys()))
+    with open("nse_screener_picks.csv", "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(export_rows[0].keys()))
         writer.writeheader()
-        writer.writerows(final_rows)
+        writer.writerows(export_rows)
 
     send_telegram(msg)
 
