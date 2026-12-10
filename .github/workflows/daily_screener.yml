@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Run mode (intraday, final, or test_intraday)'
+        description: 'Run mode (auto, intraday, final, test_intraday, or sync_commands)'
         required: false
         default: 'auto'
         type: choice
@@ -13,11 +13,19 @@ on:
           - intraday
           - final
           - test_intraday
+          - sync_commands
       bypass_hours:
         description: 'Allow testing intraday mode outside 9:15 AM - 3:30 PM IST'
         required: false
         default: false
         type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nse-screener
+  cancel-in-progress: false
 
 jobs:
   screen:
@@ -39,10 +47,24 @@ jobs:
           restore-keys: |
             screener-state-
 
-      - name: Run NSE Screener & Notify Telegram
+      - name: Run NSE Screener & Portfolio Bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RUN_MODE: ${{ inputs.mode || 'auto' }}
           BYPASS_HOURS: ${{ inputs.bypass_hours || 'false' }}
         run: python nse_screener.py
+
+      - name: Save portfolio.json to repository
+        if: always()
+        run: |
+          if [ -f portfolio.json ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add portfolio.json
+            if ! git diff --cached --quiet; then
+              git commit -m "Update portfolio.json [skip ci]"
+              git pull --rebase origin "${{ github.ref_name }}" || true
+              git push
+            fi
+          fi
