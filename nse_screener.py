@@ -323,6 +323,65 @@ def format_stock_lines(rows, upgraded_symbols=None):
     return "".join(lines)
 
 
+def send_dummy_intraday_test(time_str):
+    """Sends a sample intraday alert to verify Telegram formatting without touching live cache."""
+    dummy_p1 = [
+        {
+            "Symbol": "TESTLARGE",
+            "Sector": "Industrial Manufacturing",
+            "Price": 1482.50,
+            "MCap(Cr)": 28450,
+            "ROCE%": 24.6,
+            "52W_Dist%": -1.2,
+            "50DMA%": 6.4,
+            "RSI_14D": 63.2,
+            "RSI_W": 67.8,
+            "Vol_vs_20D": 2.15,
+            "3M_Ret%": 18.4,
+        },
+        {
+            "Symbol": "TESTSMALL1",
+            "Sector": "Specialty Chemicals",
+            "Price": 642.10,
+            "MCap(Cr)": 6850,
+            "ROCE%": 21.3,
+            "52W_Dist%": -0.4,
+            "50DMA%": 8.1,
+            "RSI_14D": 65.0,
+            "RSI_W": 70.1,
+            "Vol_vs_20D": 1.74,
+            "3M_Ret%": 22.7,
+        },
+    ]
+    dummy_p2 = [
+        {
+            "Symbol": "TESTSMALL2",
+            "Sector": "Electronic Components",
+            "Price": 915.00,
+            "MCap(Cr)": 7920,
+            "ROCE%": 19.8,
+            "52W_Dist%": -2.8,
+            "50DMA%": 4.2,
+            "RSI_14D": 58.4,
+            "RSI_W": 62.5,
+            "Vol_vs_20D": 1.26,
+            "3M_Ret%": 15.1,
+        },
+    ]
+
+    msg = (
+        f"🧪 <b>[TEST MODE] NSE Intraday Breakout Alert</b> ({time_str})\n"
+        f"<i>Dummy sample data — live deduplication cache was not modified.</i>\n"
+        f"Nifty 50 3M Return: <b>10.5%</b>\n\n"
+        f"🚀 <b>PRIORITY 1: Breakout Picks (Vol ≥ {MIN_VOL_MULT}x)</b> [{len(dummy_p1)}]"
+        f"{format_stock_lines(dummy_p1, upgraded_symbols={'TESTSMALL1'})}\n\n"
+        f"👀 <b>PRIORITY 2: Coiled Watchlist (Vol {FALLBACK_VOL_MULT}x – {MIN_VOL_MULT - 0.01:.2f}x)</b> [{len(dummy_p2)}]"
+        f"{format_stock_lines(dummy_p2)}"
+    )
+    send_telegram(msg)
+    print("Dummy intraday test alert sent successfully.")
+
+
 def fetch_high_gmp_mainboard_ipos():
     """
     Checks live Mainboard IPOs (Open or Upcoming) with GMP > 15%.
@@ -330,7 +389,7 @@ def fetch_high_gmp_mainboard_ipos():
     """
     found = {}
 
-    # Source 1: gmptoday.in free public JSON feed (top active high-signal IPOs)
+    # Source 1: gmptoday.in free public JSON feed
     try:
         req = urllib.request.Request("https://gmptoday.in/api/gmp.json", headers=HEADERS)
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -363,13 +422,12 @@ def fetch_high_gmp_mainboard_ipos():
     except Exception as e:
         print(f"gmptoday.in IPO check skipped: {e}")
 
-    # Source 2: ipomarket.in Mainboard GMP table (HTML parse, Mainboard section only)
+    # Source 2: ipomarket.in Mainboard GMP table
     try:
         req = urllib.request.Request("https://www.ipomarket.in/gmp", headers=HEADERS)
         with urllib.request.urlopen(req, timeout=15) as resp:
             page = resp.read().decode("utf-8", errors="ignore")
 
-        # Isolate only the Mainboard section before any SME IPO section appears
         mb_start = re.search(r"Mainboard\s+IPO", page, re.IGNORECASE)
         if mb_start:
             section = page[mb_start.start():]
@@ -429,6 +487,12 @@ def run_screener():
 
     mode = os.environ.get("RUN_MODE", "auto").strip().lower()
     bypass_hours = os.environ.get("BYPASS_HOURS", "false").strip().lower() == "true"
+
+    # One-click dummy intraday format test
+    if mode == "test_intraday":
+        print(f"[{time_str}] Mode: TEST_INTRADAY | Sending dummy intraday sample to Telegram...")
+        send_dummy_intraday_test(time_str)
+        return
 
     if mode == "auto":
         mode = "final" if (dt.hour > 15 or (dt.hour == 15 and dt.minute >= 30)) else "intraday"
@@ -523,13 +587,15 @@ def run_screener():
 
     p1_rows, p2_rows, p3_rows = [], [], []
     for r in shortlist:
-        if r["Perf.3M"] <= nifty_3m:
-            continue
         sym = r["name"]
+        if r["Perf.3M"] <= nifty_3m:
+            print(f"  [Failed Nifty RS] {sym}: 3M={r['Perf.3M']:.1f}% <= Nifty {nifty_3m:.1f}%")
+            continue
         try:
             # Check 20-day volume first (fast)
             _, vols = fetch_yahoo_history(f"{sym}.NS", range_str="2mo")
             if len(vols) < 22:
+                print(f"  [Skipped] {sym}: fewer than 22 volume sessions")
                 continue
 
             today_vol = vols[-1]
@@ -538,10 +604,12 @@ def run_screener():
 
             # In intraday mode, skip low-volume (<1.0x) stocks before calling quarterly financials
             if mode == "intraday" and vol_ratio < FALLBACK_VOL_MULT:
+                print(f"  [Below Vol] {sym}: Vol={vol_ratio:.2f}x < {FALLBACK_VOL_MULT}x")
                 continue
 
             # Strict 3-quarter profit consistency + zero-loss + outlier exclusion check
             if not check_quarterly_profit_consistency(sym):
+                print(f"  [Failed 3Q Profit] {sym} (Vol={vol_ratio:.2f}x)")
                 continue
 
             mcap_cr = int(round(r["market_cap_basic"] / 1e7, 0))
