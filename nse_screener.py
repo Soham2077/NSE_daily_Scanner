@@ -10,30 +10,34 @@ import urllib.parse
 import urllib.request
 
 # ================= CONFIG (Tweak thresholds here) =================
-MIN_MCAP_CR         = 5_000    # ₹5,000 Cr+ (Small, Mid & Large Cap)
-SMALL_CAP_MAX_CR    = 10_000   # Stocks from ₹5,000 Cr to ₹10,000 Cr tagged as Small Cap
-MIN_ROCE            = 15.0     # %
-MIN_ROE             = 15.0     # %
-MIN_CFO_EBITDA      = 70.0     # %
-MAX_DEBT_EQ         = 0.5      # Ratio (0.5 = 50%)
-DIST_52W_MIN        = -5.0     # % from 52-week high
-DIST_52W_MAX        = 5.0      # % from 52-week high
-DIST_50DMA_MIN      = 0.0      # % above 50-DMA
-DIST_50DMA_MAX      = 10.0     # % above 50-DMA
-RSI_DAILY_MIN       = 50.0
-RSI_DAILY_MAX       = 68.0
-RSI_WEEKLY_MAX      = 75.0
-MIN_VOL_MULT        = 1.5      # Priority 1: Breakout volume target (1.5x+)
-FALLBACK_VOL_MULT   = 1.0      # Priority 2: Coiled volume watchlist (1.0x to 1.49x)
-WATCHLIST_VOL_MULT  = 0.0      # Priority 3: Low-volume fallback at 3:35 PM only
+MIN_MCAP_CR          = 5_000    # ₹5,000 Cr+ (Small, Mid & Large Cap)
+SMALL_CAP_MAX_CR     = 10_000   # Stocks from ₹5,000 Cr to ₹10,000 Cr tagged as Small Cap
+MIN_ROCE             = 15.0     # %
+MIN_ROE              = 15.0     # %
+MIN_CFO_EBITDA       = 70.0     # %
+MAX_DEBT_EQ          = 0.5      # Ratio (0.5 = 50%)
+DIST_52W_MIN         = -5.0     # % from 52-week high
+DIST_52W_MAX         = 5.0      # % from 52-week high
+DIST_50DMA_MIN       = 0.0      # % above 50-DMA
+DIST_50DMA_MAX       = 10.0     # % above 50-DMA
+RSI_DAILY_MIN        = 50.0
+RSI_DAILY_MAX        = 68.0
+RSI_WEEKLY_MAX       = 75.0
+MIN_VOL_MULT         = 1.5      # Priority 1: Breakout volume target (1.5x+)
+FALLBACK_VOL_MULT    = 1.0      # Priority 2: Coiled volume watchlist (1.0x to 1.49x)
+WATCHLIST_VOL_MULT   = 0.0      # Priority 3: Low-volume fallback at 3:35 PM only
+
+# Breakout candle quality rules (applies to P1 & P2 volume alerts)
+REQUIRE_GREEN_CANDLE = True     # Require Close > Open (blocks high-vol red traps)
+MIN_CANDLE_RANGE_POS = 0.70     # Must trade/close in top 30% of daily High-Low range
 
 # Quarterly profit consistency rules
-Q_MAX_DROP_PCT      = 20.0     # Max allowed drop below adjusted annual quarterly avg (-20%)
-Q_OUTLIER_ABOVE_PCT = 40.0     # Exclude quarters > +40% above raw annual quarterly avg
+Q_MAX_DROP_PCT       = 20.0     # Max allowed drop below adjusted annual quarterly avg (-20%)
+Q_OUTLIER_ABOVE_PCT  = 40.0     # Exclude quarters > +40% above raw annual quarterly avg
 
 # Mainboard IPO GMP rule (3:35 PM final run only)
-MIN_IPO_GMP_PCT     = 15.0     # Only alert Mainboard IPOs strictly above 15% GMP
-STATE_FILE          = "daily_state.json"
+MIN_IPO_GMP_PCT      = 15.0     # Only alert Mainboard IPOs strictly above 15% GMP
+STATE_FILE           = "daily_state.json"
 # ==================================================================
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
@@ -217,9 +221,55 @@ def fetch_yahoo_history(symbol, range_str="2mo"):
         data = json.loads(resp.read().decode("utf-8"))
 
     quote = data["chart"]["result"][0]["indicators"]["quote"][0]
-    closes = [c for c in quote.get("close", []) if c is not None]
-    volumes = [v for v in quote.get("volume", []) if v is not None]
-    return closes, volumes
+    opens = quote.get("open", [])
+    highs = quote.get("high", [])
+    lows = quote.get("low", [])
+    closes = quote.get("close", [])
+    volumes = [v for v in quote.get("volume", []) if is_num(v)]
+
+    valid_candles = [
+        (o, h, l, c)
+        for o, h, l, c in zip(opens, highs, lows, closes)
+        if is_num(o, h, l, c)
+    ]
+    latest_candle = valid_candles[-1] if valid_candles else None
+    prev_close = valid_candles[-2][3] if len(valid_candles) >= 2 else None
+    return volumes, latest_candle, prev_close
+
+
+def check_breakout_candle_quality(latest_candle, prev_close=None):
+    """
+    Verifies buyer control on breakout/coiled volume days:
+    1. Green candle: Close > Open (or flat upper-circuit lock above previous close).
+    2. Upper-wick filter: Close sits in the top 30% of the daily High-Low range (>= 0.70).
+    Returns (passed: bool, range_pos_pct: int, reason: str).
+    """
+    if not latest_candle:
+        return False, 0, "missing OHLC data"
+
+    o, h, l, c = latest_candle
+    span = h - l
+
+    if span <= 0:
+        # Handles upper-circuit lock where Open == High == Low == Close > previous close
+        if prev_close is not None and c > prev_close:
+            return True, 100, "upper-circuit lock"
+        return False, 0, "flat/zero-range candle"
+
+    range_pos = (c - l) / span
+    range_pos_pct = int(round(range_pos * 100))
+
+    if REQUIRE_GREEN_CANDLE and c <= o:
+        return False, range_pos_pct, f"red/doji candle (C={c:.2f} <= O={o:.2f})"
+
+    if range_pos < MIN_CANDLE_RANGE_POS:
+        return (
+            False,
+            range_pos_pct,
+            f"long upper wick (pos={range_pos_pct}% < {int(MIN_CANDLE_RANGE_POS * 100)}%)",
+        )
+
+    return True, range_pos_pct, "ok"
 
 
 def check_quarterly_profit_consistency(symbol):
@@ -314,10 +364,11 @@ def format_stock_lines(rows, upgraded_symbols=None):
             else f" (₹{mcap_cr:,} Cr)"
         )
         upgrade_tag = " ⬆️ <b>[UPGRADED to P1]</b>" if r["Symbol"] in upgraded_symbols else ""
+        candle_str = f" | RangePos: {r['Candle_Pos%']}%" if "Candle_Pos%" in r else ""
         lines.append(
             f"\n• <b>{sym}</b>{small_cap_tag}{upgrade_tag}\n"
             f"  Price: ₹{r['Price']} — <i>{sec}</i>\n"
-            f"  Vol: <b>{r['Vol_vs_20D']}x</b> | 52W: {r['52W_Dist%']}% | 50DMA: +{r['50DMA%']}%\n"
+            f"  Vol: <b>{r['Vol_vs_20D']}x</b>{candle_str} | 52W: {r['52W_Dist%']}% | 50DMA: +{r['50DMA%']}%\n"
             f"  RSI(D/W): {r['RSI_14D']}/{r['RSI_W']} | ROCE: {r['ROCE%']}% | 3M: +{r['3M_Ret%']}%"
         )
     return "".join(lines)
@@ -337,6 +388,7 @@ def send_dummy_intraday_test(time_str):
             "RSI_14D": 63.2,
             "RSI_W": 67.8,
             "Vol_vs_20D": 2.15,
+            "Candle_Pos%": 91,
             "3M_Ret%": 18.4,
         },
         {
@@ -350,6 +402,7 @@ def send_dummy_intraday_test(time_str):
             "RSI_14D": 65.0,
             "RSI_W": 70.1,
             "Vol_vs_20D": 1.74,
+            "Candle_Pos%": 84,
             "3M_Ret%": 22.7,
         },
     ]
@@ -365,6 +418,7 @@ def send_dummy_intraday_test(time_str):
             "RSI_14D": 58.4,
             "RSI_W": 62.5,
             "Vol_vs_20D": 1.26,
+            "Candle_Pos%": 77,
             "3M_Ret%": 15.1,
         },
     ]
@@ -582,7 +636,10 @@ def run_screener():
             r["_dist_50dma"] = dist_50dma
             shortlist.append(r)
 
-    print(f"2/4 {len(shortlist)} stocks passed fast checks. Verifying Nifty RS, 3Q profit consistency & 20D volume...")
+    print(
+        f"2/4 {len(shortlist)} stocks passed fast checks. "
+        f"Verifying Nifty RS, 20D volume, candle quality & 3Q profit consistency..."
+    )
     nifty_3m = fetch_nifty_3m()
 
     p1_rows, p2_rows, p3_rows = [], [], []
@@ -592,8 +649,8 @@ def run_screener():
             print(f"  [Failed Nifty RS] {sym}: 3M={r['Perf.3M']:.1f}% <= Nifty {nifty_3m:.1f}%")
             continue
         try:
-            # Check 20-day volume first (fast)
-            _, vols = fetch_yahoo_history(f"{sym}.NS", range_str="2mo")
+            # Check 20-day volume and daily OHLC candle (single Yahoo call)
+            vols, latest_candle, prev_close = fetch_yahoo_history(f"{sym}.NS", range_str="2mo")
             if len(vols) < 22:
                 print(f"  [Skipped] {sym}: fewer than 22 volume sessions")
                 continue
@@ -602,9 +659,17 @@ def run_screener():
             avg_20d_vol = sum(vols[-21:-1]) / 20
             vol_ratio = today_vol / avg_20d_vol if avg_20d_vol > 0 else 0
 
-            # In intraday mode, skip low-volume (<1.0x) stocks before calling quarterly financials
+            # In intraday mode, skip low-volume (<1.0x) stocks before extra checks
             if mode == "intraday" and vol_ratio < FALLBACK_VOL_MULT:
                 print(f"  [Below Vol] {sym}: Vol={vol_ratio:.2f}x < {FALLBACK_VOL_MULT}x")
+                continue
+
+            # Breakout candle quality filter for P1 & P2 (green candle + top 30% of High-Low range)
+            candle_ok, candle_pos_pct, candle_reason = check_breakout_candle_quality(
+                latest_candle, prev_close
+            )
+            if vol_ratio >= FALLBACK_VOL_MULT and not candle_ok:
+                print(f"  [Failed Candle] {sym} (Vol={vol_ratio:.2f}x): {candle_reason}")
                 continue
 
             # Strict 3-quarter profit consistency + zero-loss + outlier exclusion check
@@ -629,6 +694,7 @@ def run_screener():
                 "RSI_14D": round(r["RSI"], 1),
                 "RSI_W": round(r["RSI|1W"], 1),
                 "Vol_vs_20D": round(vol_ratio, 2),
+                "Candle_Pos%": candle_pos_pct,
                 "3M_Ret%": round(r["Perf.3M"], 1),
                 "Nifty_3M%": round(nifty_3m, 1),
             }
