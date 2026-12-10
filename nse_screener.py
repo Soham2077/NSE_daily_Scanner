@@ -31,6 +31,9 @@ WATCHLIST_VOL_MULT    = 0.0      # Priority 3: Low-volume fallback at 3:35 PM on
 VIX_CAUTION_LEVEL     = 18.0     # VIX >= 18 triggers CAUTION
 VIX_DEFENSIVE_LEVEL   = 22.0     # VIX > 22 triggers DEFENSIVE
 
+# Upcoming earnings gap-risk warning (warning tag only; never rejects stocks)
+EARNINGS_WARN_DAYS    = 7        # Flag stocks with scheduled results within 0–7 days
+
 # Intraday volume pace projection (applies only during intraday market hours)
 USE_INTRADAY_VOL_PACE = True     # Project full-day volume using NSE U-shaped curve
 VOL_PACE_START_MIN    = 30       # Start projecting 30 mins after open (9:45 AM IST)
@@ -74,6 +77,7 @@ FIELDS = [
     "ebit_ttm", "ebitda_ttm",
     "cash_f_operating_activities_ttm", "cash_f_operating_activities_fy",
     "total_assets_fq", "total_current_liabilities_fq",
+    "earnings_release_next_date",
 ]
 
 INVESTING_QUOTES = [
@@ -126,6 +130,29 @@ def calc_ema(values, period):
     for v in values[period:]:
         ema = (v * k) + (ema * (1.0 - k))
     return ema
+
+
+def get_earnings_warning(earnings_ts, dt_ist):
+    """
+    Returns a warning string if scheduled next earnings are within 0..EARNINGS_WARN_DAYS days,
+    otherwise returns an empty string (never rejects stocks with missing dates).
+    """
+    if not is_num(earnings_ts) or earnings_ts <= 0:
+        return ""
+    try:
+        ts = float(earnings_ts)
+        if ts > 1e12:  # Handle millisecond timestamps defensively
+            ts /= 1000.0
+        earn_date = datetime.datetime.fromtimestamp(ts, IST).date()
+        days_away = (earn_date - dt_ist.date()).days
+        if 0 <= days_away <= EARNINGS_WARN_DAYS:
+            date_str = earn_date.strftime("%d %b").lstrip("0")
+            if days_away == 0:
+                return f"Earnings TODAY ({date_str})"
+            return f"Earnings in {days_away}d ({date_str})"
+    except Exception:
+        pass
+    return ""
 
 
 def get_nse_cum_vol_fraction(mins_elapsed):
@@ -556,17 +583,22 @@ def format_stock_lines(rows, upgraded_symbols=None):
             vol_str = f"Vol: <b>{r['Vol_vs_20D']}x</b>"
 
         candle_str = f" | RangePos: {r['Candle_Pos%']}%" if "Candle_Pos%" in r else ""
+        earn_warn = r.get("Earnings_Warn") or ""
+        earn_line = f"\n  ⚠️ <b>{html.escape(earn_warn)}</b> — gap risk" if earn_warn else ""
+
         lines.append(
             f"\n• <b>{sym}</b>{small_cap_tag}{upgrade_tag}\n"
             f"  Price: ₹{r['Price']} — <i>{sec}</i>\n"
             f"  {vol_str}{candle_str} | 52W: {r['52W_Dist%']}% | 50DMA: +{r['50DMA%']}%\n"
             f"  RSI(D/W): {r['RSI_14D']}/{r['RSI_W']} | ROCE: {r['ROCE%']}% | 3M: +{r['3M_Ret%']}%"
+            f"{earn_line}"
         )
     return "".join(lines)
 
 
-def send_dummy_intraday_test(time_str):
+def send_dummy_intraday_test(dt_ist, time_str):
     """Sends a sample intraday alert to verify Telegram formatting without touching live cache."""
+    sample_earn_date = (dt_ist + datetime.timedelta(days=3)).strftime("%d %b").lstrip("0")
     dummy_p1 = [
         {
             "Symbol": "TESTLARGE",
@@ -582,6 +614,7 @@ def send_dummy_intraday_test(time_str):
             "Pace_Vol_vs_20D": 2.15,
             "Candle_Pos%": 91,
             "3M_Ret%": 18.4,
+            "Earnings_Warn": "",
         },
         {
             "Symbol": "TESTSMALL1",
@@ -597,6 +630,7 @@ def send_dummy_intraday_test(time_str):
             "Pace_Vol_vs_20D": 1.74,
             "Candle_Pos%": 84,
             "3M_Ret%": 22.7,
+            "Earnings_Warn": f"Earnings in 3d ({sample_earn_date})",
         },
     ]
     dummy_p2 = [
@@ -614,6 +648,7 @@ def send_dummy_intraday_test(time_str):
             "Pace_Vol_vs_20D": 1.26,
             "Candle_Pos%": 77,
             "3M_Ret%": 15.1,
+            "Earnings_Warn": "",
         },
     ]
 
@@ -740,7 +775,7 @@ def run_screener():
     # One-click dummy intraday format test
     if mode == "test_intraday":
         print(f"[{time_str}] Mode: TEST_INTRADAY | Sending dummy intraday sample to Telegram...")
-        send_dummy_intraday_test(time_str)
+        send_dummy_intraday_test(dt, time_str)
         return
 
     if mode == "auto":
@@ -886,6 +921,7 @@ def run_screener():
                 continue
 
             mcap_cr = int(round(r["market_cap_basic"] / 1e7, 0))
+            earnings_warn = get_earnings_warning(r.get("earnings_release_next_date"), dt)
             entry = {
                 "Priority": "",
                 "Symbol": sym,
@@ -906,6 +942,7 @@ def run_screener():
                 "Candle_Pos%": candle_pos_pct,
                 "3M_Ret%": round(r["Perf.3M"], 1),
                 "Nifty_3M%": round(nifty_3m, 1),
+                "Earnings_Warn": earnings_warn,
             }
 
             if eff_vol_ratio >= MIN_VOL_MULT:
