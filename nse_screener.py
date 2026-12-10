@@ -1,30 +1,43 @@
 import csv
+import datetime
 import html
 import json
 import os
+import re
 import statistics
+import time
 import urllib.parse
 import urllib.request
 
 # ================= CONFIG (Tweak thresholds here) =================
-MIN_MCAP_CR        = 10_000   # ₹10,000 Cr+ (~Large & Mid Cap; use 20_000 for stricter)
-MIN_ROCE           = 15.0     # % (change to 20.0 for stricter)
-MIN_ROE            = 15.0     # % (change to 20.0 for stricter)
-MIN_CFO_EBITDA     = 70.0     # % (change to 80.0 for stricter)
-MAX_DEBT_EQ        = 0.5      # Ratio (0.5 = 50%)
-DIST_52W_MIN       = -5.0     # % from 52-week high
-DIST_52W_MAX       = 5.0      # % from 52-week high
-DIST_50DMA_MIN     = 0.0      # % above 50-DMA
-DIST_50DMA_MAX     = 10.0     # % above 50-DMA
-RSI_DAILY_MIN      = 50.0
-RSI_DAILY_MAX      = 68.0
-RSI_WEEKLY_MAX     = 75.0
-MIN_VOL_MULT       = 1.5      # Priority 1: Breakout volume target (1.5x+)
-FALLBACK_VOL_MULT  = 1.0      # Priority 2: Coiled volume watchlist (1.0x to 1.49x)
-WATCHLIST_VOL_MULT = 0.0      # Priority 3: Low-volume fallback if P1 & P2 are both empty
+MIN_MCAP_CR         = 5_000    # ₹5,000 Cr+ (Small, Mid & Large Cap)
+SMALL_CAP_MAX_CR    = 10_000   # Stocks from ₹5,000 Cr to ₹10,000 Cr tagged as Small Cap
+MIN_ROCE            = 15.0     # %
+MIN_ROE             = 15.0     # %
+MIN_CFO_EBITDA      = 70.0     # %
+MAX_DEBT_EQ         = 0.5      # Ratio (0.5 = 50%)
+DIST_52W_MIN        = -5.0     # % from 52-week high
+DIST_52W_MAX        = 5.0      # % from 52-week high
+DIST_50DMA_MIN      = 0.0      # % above 50-DMA
+DIST_50DMA_MAX      = 10.0     # % above 50-DMA
+RSI_DAILY_MIN       = 50.0
+RSI_DAILY_MAX       = 68.0
+RSI_WEEKLY_MAX      = 75.0
+MIN_VOL_MULT        = 1.5      # Priority 1: Breakout volume target (1.5x+)
+FALLBACK_VOL_MULT   = 1.0      # Priority 2: Coiled volume watchlist (1.0x to 1.49x)
+WATCHLIST_VOL_MULT  = 0.0      # Priority 3: Low-volume fallback at 3:35 PM only
+
+# Quarterly profit consistency rules
+Q_MAX_DROP_PCT      = 20.0     # Max allowed drop below adjusted annual quarterly avg (-20%)
+Q_OUTLIER_ABOVE_PCT = 40.0     # Exclude quarters > +40% above raw annual quarterly avg
+
+# Mainboard IPO GMP rule (3:35 PM final run only)
+MIN_IPO_GMP_PCT     = 15.0     # Only alert Mainboard IPOs strictly above 15% GMP
+STATE_FILE          = "daily_state.json"
 # ==================================================================
 
-HEADERS = {"User-Agent": "Mozilla/5.0"}
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
 FIELDS = [
     "name", "sector", "close", "volume", "market_cap_basic",
@@ -37,23 +50,76 @@ FIELDS = [
     "total_assets_fq", "total_current_liabilities_fq",
 ]
 
+INVESTING_QUOTES = [
+    ("The stock market is a device for transferring money from the impatient to the patient.", "Warren Buffett"),
+    ("The big money is not in the buying and selling, but in the waiting.", "Charlie Munger"),
+    ("In the short run, the market is a voting machine, but in the long run, it is a weighing machine.", "Benjamin Graham"),
+    ("Know what you own, and know why you own it.", "Peter Lynch"),
+    ("Respect the market. Have an open mind. Know what to stake. Know when to take a loss.", "Rakesh Jhunjhunwala"),
+    ("Risk comes from not knowing what you're doing.", "Warren Buffett"),
+    ("The four most dangerous words in investing are: 'This time it's different.'", "Sir John Templeton"),
+    ("Rule No. 1: Never lose money. Rule No. 2: Never forget Rule No. 1.", "Warren Buffett"),
+    ("Cut your losses short and let your winners run.", "Jesse Livermore"),
+    ("What seems too high and risky to the majority generally goes higher, and what seems low and cheap generally goes lower.", "William O'Neil"),
+    ("Good investing is not necessarily about making good decisions. It's about consistently not screwing up.", "Morgan Housel"),
+    ("It's not whether you're right or wrong that's important, but how much money you make when you're right and how much you lose when you're wrong.", "George Soros"),
+    ("Successful investing is about managing risk, not avoiding it.", "Benjamin Graham"),
+    ("Superior investors know that high quality doesn't guarantee a good investment; price paid matters.", "Howard Marks"),
+    ("Price is what you pay. Value is what you get.", "Warren Buffett"),
+    ("The trend is your friend until the end when it bends.", "Ed Seykota"),
+    ("Amateurs want to be right. Professionals want to make money.", "Mark Minervini"),
+    ("Markets can remain irrational longer than you can remain solvent.", "John Maynard Keynes"),
+    ("Compound interest is the eighth wonder of the world. He who understands it, earns it; he who doesn't, pays it.", "Albert Einstein"),
+    ("Never invest in a business you cannot understand.", "Warren Buffett"),
+    ("Far more money has been lost by investors trying to anticipate corrections than lost in the corrections themselves.", "Peter Lynch"),
+    ("Invert, always invert.", "Charlie Munger"),
+    ("Wait for the right pitch. In investing, there are no called strikes.", "Warren Buffett"),
+    ("Discipline is the bridge between goals and accomplishment in the markets.", "Mark Minervini"),
+    ("You get recessions, you have stock market declines. If you don't understand that's going to happen, you're not ready for the markets.", "Peter Lynch"),
+    ("An investment in knowledge pays the best interest.", "Benjamin Franklin"),
+    ("The essence of investment management is the management of risks, not the management of returns.", "Benjamin Graham"),
+    ("Bull markets are born on pessimism, grow on skepticism, mature on optimism, and die on euphoria.", "Sir John Templeton"),
+    ("Don't look for the needle in the haystack. Just buy the haystack—or only the sharpest leaders.", "John Bogle"),
+    ("Focus on the downside, and the upside will take care of itself.", "Howard Marks"),
+]
+
 
 def is_num(*values):
     return all(isinstance(v, (int, float)) for v in values)
+
+
+def now_ist():
+    return datetime.datetime.now(IST)
+
+
+def load_daily_state(today_str):
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("date") == today_str and isinstance(data.get("alerted"), dict):
+                return data
+        except Exception:
+            pass
+    return {"date": today_str, "alerted": {}}
+
+
+def save_daily_state(state):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
 
 
 def send_telegram(html_message):
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
-        print("Telegram credentials not set; skipping phone notification.")
+        print("Telegram credentials not set; printing message locally:\n", html_message)
         return
 
     api_url = f"https://api.telegram.org/bot{token}/sendMessage"
     lines = html_message.split("\n")
     chunks, current = [], ""
 
-    # Keep each message safely under Telegram's 4,096-character limit
     for line in lines:
         if len(current) + len(line) + 1 > 3800:
             chunks.append(current)
@@ -74,6 +140,7 @@ def send_telegram(html_message):
         with urllib.request.urlopen(req, timeout=15) as resp:
             if resp.status != 200:
                 print(f"Telegram API warning: HTTP {resp.status}")
+        time.sleep(0.3)
     print("Sent notification to Telegram!")
 
 
@@ -89,7 +156,7 @@ def fetch_tv_universe():
         "symbols": {"query": {"types": []}, "tickers": []},
         "columns": FIELDS,
         "sort": {"sortBy": "market_cap_basic", "sortOrder": "desc"},
-        "range": [0, 1000],
+        "range": [0, 2500],
     }
     req = urllib.request.Request(
         url,
@@ -107,6 +174,41 @@ def fetch_tv_universe():
     return rows
 
 
+def fetch_nifty_3m():
+    url = "https://scanner.tradingview.com/india/scan"
+    payload = {
+        "symbols": {"tickers": ["NSE:NIFTY"]},
+        "columns": ["Perf.3M"],
+    }
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={**HEADERS, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        val = raw["data"][0]["d"][0]
+        if is_num(val):
+            return float(val)
+    except Exception:
+        pass
+
+    encoded = urllib.parse.quote("^NSEI")
+    yh_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range=4mo&interval=1d"
+    req = urllib.request.Request(yh_url, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    res = data["chart"]["result"][0]
+    ts = res["timestamp"]
+    closes = res["indicators"]["quote"][0]["close"]
+    pairs = [(t, c) for t, c in zip(ts, closes) if c is not None]
+    target_ts = pairs[-1][0] - (90 * 86400)
+    past_close = min(pairs, key=lambda p: abs(p[0] - target_ts))[1]
+    return ((pairs[-1][1] / past_close) - 1) * 100
+
+
 def fetch_yahoo_history(symbol, range_str="2mo"):
     encoded = urllib.parse.quote(symbol)
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range={range_str}&interval=1d"
@@ -120,23 +222,214 @@ def fetch_yahoo_history(symbol, range_str="2mo"):
     return closes, volumes
 
 
-def format_stock_lines(rows):
+def check_quarterly_profit_consistency(symbol):
+    """
+    Rules:
+    1. Fetch last 4 quarters of Net Income from Yahoo Finance fundamentals-timeseries.
+    2. Reject immediately if ANY single quarter is <= 0 (loss or zero).
+    3. Compute raw annual quarterly average from the last 4 quarters (or 3 if only 3 exist).
+    4. Exclude exceptional outlier quarters (> +40% above raw average) and recompute adjusted average.
+    5. Verify each of the latest 3 quarters is profitable (> 0) and >= (adjusted average * 0.80).
+    """
+    now_ts = int(time.time())
+    start_ts = now_ts - int(2.2 * 365 * 86400)
+    encoded = urllib.parse.quote(f"{symbol}.NS")
+    url = (
+        f"https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/timeseries/"
+        f"{encoded}?type=quarterlyNetIncome,quarterlyNetIncomeCommonStockholders"
+        f"&period1={start_ts}&period2={now_ts}"
+    )
+    try:
+        req = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return False
+
+    results = data.get("timeseries", {}).get("result", [])
+    series_map = {}
+    for block in results:
+        for key in ("quarterlyNetIncome", "quarterlyNetIncomeCommonStockholders"):
+            if key in block and isinstance(block[key], list):
+                pts = {}
+                for item in block[key]:
+                    if not isinstance(item, dict):
+                        continue
+                    dt = item.get("asOfDate")
+                    val = (item.get("reportedValue") or {}).get("raw")
+                    if dt and is_num(val):
+                        pts[dt] = float(val)
+                if pts:
+                    series_map[key] = [v for _, v in sorted(pts.items())]
+
+    quarters = series_map.get("quarterlyNetIncome") or series_map.get("quarterlyNetIncomeCommonStockholders")
+    if not quarters or len(quarters) < 3:
+        return False
+
+    # Inspect trailing 4 quarters (1 full year) if available, otherwise last 3
+    q_year = quarters[-4:] if len(quarters) >= 4 else quarters[-3:]
+
+    # Rule: Even a single quarter in loss disqualifies the stock
+    if any(q <= 0 for q in q_year):
+        return False
+
+    raw_avg = sum(q_year) / len(q_year)
+    if raw_avg <= 0:
+        return False
+
+    # Exclude exceptional upside outlier quarters (> +40% above raw annual average)
+    outlier_cap = raw_avg * (1.0 + Q_OUTLIER_ABOVE_PCT / 100.0)
+    normal_quarters = [q for q in q_year if q <= outlier_cap]
+    adj_avg = (sum(normal_quarters) / len(normal_quarters)) if normal_quarters else raw_avg
+
+    # Verify the previous 3 quarters stay within -20% of the adjusted average and remain profitable
+    floor_val = adj_avg * (1.0 - Q_MAX_DROP_PCT / 100.0)
+    last_3 = q_year[-3:]
+    return all(q > 0 and q >= floor_val for q in last_3)
+
+
+def format_stock_lines(rows, upgraded_symbols=None):
     if not rows:
         return "\n• <i>None today</i>"
+    upgraded_symbols = upgraded_symbols or set()
     lines = []
     for r in rows:
         sym = html.escape(r["Symbol"])
         sec = html.escape(r["Sector"])
+        mcap_cr = r["MCap(Cr)"]
+        small_cap_tag = (
+            f" 🏷️ <b>[SMALL CAP • ₹{mcap_cr:,} Cr]</b>"
+            if MIN_MCAP_CR <= mcap_cr < SMALL_CAP_MAX_CR
+            else f" (₹{mcap_cr:,} Cr)"
+        )
+        upgrade_tag = " ⬆️ <b>[UPGRADED to P1]</b>" if r["Symbol"] in upgraded_symbols else ""
         lines.append(
-            f"\n• <b>{sym}</b> (₹{r['Price']}) — <i>{sec}</i>\n"
+            f"\n• <b>{sym}</b>{small_cap_tag}{upgrade_tag}\n"
+            f"  Price: ₹{r['Price']} — <i>{sec}</i>\n"
             f"  Vol: <b>{r['Vol_vs_20D']}x</b> | 52W: {r['52W_Dist%']}% | 50DMA: +{r['50DMA%']}%\n"
             f"  RSI(D/W): {r['RSI_14D']}/{r['RSI_W']} | ROCE: {r['ROCE%']}% | 3M: +{r['3M_Ret%']}%"
         )
     return "".join(lines)
 
 
+def fetch_high_gmp_mainboard_ipos():
+    """
+    Checks live Mainboard IPOs (Open or Upcoming) with GMP > 15%.
+    Combines gmptoday.in's public JSON API and ipomarket.in's Mainboard GMP table.
+    """
+    found = {}
+
+    # Source 1: gmptoday.in free public JSON feed (top active high-signal IPOs)
+    try:
+        req = urllib.request.Request("https://gmptoday.in/api/gmp.json", headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for ipo in data.get("ipos", []):
+            seg = str(ipo.get("type") or ipo.get("segment") or ipo.get("category") or "").lower()
+            if "sme" in seg:
+                continue
+            status = str(ipo.get("status") or "").lower()
+            if any(w in status for w in ("closed", "listed", "allot")):
+                continue
+
+            gmp_pct = ipo.get("gmp_pct") or ipo.get("gmp_percent")
+            gmp_rs = ipo.get("gmp_median") or ipo.get("gmp")
+            upper_price = ipo.get("price_max") or ipo.get("upper_price") or ipo.get("issue_price")
+            if gmp_pct is None and is_num(gmp_rs, upper_price) and upper_price > 0:
+                gmp_pct = (gmp_rs / upper_price) * 100.0
+
+            if is_num(gmp_pct) and float(gmp_pct) > MIN_IPO_GMP_PCT:
+                name = str(ipo.get("name") or ipo.get("company") or "").strip()
+                if name:
+                    key = re.sub(r"[^a-z0-9]", "", name.lower())
+                    found[key] = {
+                        "name": name,
+                        "gmp_pct": round(float(gmp_pct), 2),
+                        "gmp_rs": f"₹{gmp_rs}" if is_num(gmp_rs) else "N/A",
+                        "open_date": str(ipo.get("open_date") or ipo.get("open") or "TBA"),
+                        "close_date": str(ipo.get("close_date") or ipo.get("close") or "TBA"),
+                    }
+    except Exception as e:
+        print(f"gmptoday.in IPO check skipped: {e}")
+
+    # Source 2: ipomarket.in Mainboard GMP table (HTML parse, Mainboard section only)
+    try:
+        req = urllib.request.Request("https://www.ipomarket.in/gmp", headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            page = resp.read().decode("utf-8", errors="ignore")
+
+        # Isolate only the Mainboard section before any SME IPO section appears
+        mb_start = re.search(r"Mainboard\s+IPO", page, re.IGNORECASE)
+        if mb_start:
+            section = page[mb_start.start():]
+            sme_split = re.search(r"SME\s+IPO", section, re.IGNORECASE)
+            if sme_split:
+                section = section[:sme_split.start()]
+
+            for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", section, re.DOTALL | re.IGNORECASE):
+                cells = [
+                    html.unescape(re.sub(r"<[^>]+>", " ", td)).strip()
+                    for td in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.DOTALL | re.IGNORECASE)
+                ]
+                cells = [re.sub(r"\s+", " ", c) for c in cells if c]
+                if len(cells) < 4:
+                    continue
+                row_text = " | ".join(cells)
+                if re.search(r"\b(CLOSED|LISTED)\b", row_text, re.IGNORECASE):
+                    continue
+                if not re.search(r"\b(OPEN|UPCOMING)\b", row_text, re.IGNORECASE):
+                    continue
+
+                pct_match = re.search(r"([+-]?\d+(?:\.\d+)?)\s*%", row_text)
+                if not pct_match:
+                    continue
+                gmp_pct = float(pct_match.group(1))
+                if gmp_pct <= MIN_IPO_GMP_PCT:
+                    continue
+
+                rs_match = re.search(r"₹\s*(\d+(?:\.\d+)?)", " ".join(cells[2:]))
+                dates = re.findall(r"\b\d{1,2}\s+[A-Za-z]{3}(?:\s+\d{4})?\b", row_text)
+                name = re.sub(r"\b(OPEN|UPCOMING|MAINBOARD)\b.*", "", cells[0], flags=re.IGNORECASE).strip()
+                if name:
+                    key = re.sub(r"[^a-z0-9]", "", name.lower())
+                    if key not in found:
+                        found[key] = {
+                            "name": name,
+                            "gmp_pct": round(gmp_pct, 2),
+                            "gmp_rs": f"₹{rs_match.group(1)}" if rs_match else "N/A",
+                            "open_date": dates[0] if len(dates) >= 1 else "TBA",
+                            "close_date": dates[1] if len(dates) >= 2 else "TBA",
+                        }
+    except Exception as e:
+        print(f"ipomarket.in IPO check skipped: {e}")
+
+    return sorted(found.values(), key=lambda x: x["gmp_pct"], reverse=True)
+
+
+def get_daily_quote(dt_ist):
+    idx = dt_ist.toordinal() % len(INVESTING_QUOTES)
+    return INVESTING_QUOTES[idx]
+
+
 def run_screener():
-    print("1/3 Fetching NSE Large & Mid-cap universe...")
+    dt = now_ist()
+    today_str = dt.strftime("%Y-%m-%d")
+    time_str = dt.strftime("%I:%M %p IST")
+
+    mode = os.environ.get("RUN_MODE", "auto").strip().lower()
+    bypass_hours = os.environ.get("BYPASS_HOURS", "false").strip().lower() == "true"
+
+    if mode == "auto":
+        mode = "final" if (dt.hour > 15 or (dt.hour == 15 and dt.minute >= 30)) else "intraday"
+
+    # Guard against 9:00 AM / 3:45 PM edge ticks from a generic 9-15 hourly cron
+    if mode == "intraday" and not bypass_hours:
+        mins_since_midnight = dt.hour * 60 + dt.minute
+        if mins_since_midnight < (9 * 60 + 15) or mins_since_midnight > (15 * 60 + 30):
+            print(f"[{time_str}] Outside NSE market hours (09:15–15:30 IST). Exiting silently.")
+            return
+
+    print(f"[{time_str}] Mode: {mode.upper()} | 1/4 Fetching NSE ₹{MIN_MCAP_CR:,} Cr+ universe...")
     universe = fetch_tv_universe()
 
     sector_buckets = {}
@@ -214,18 +507,8 @@ def run_screener():
             r["_dist_50dma"] = dist_50dma
             shortlist.append(r)
 
-    print(f"2/3 {len(shortlist)} stocks passed initial checks. Checking Nifty RS + 20D volume...")
-    if not shortlist:
-        send_telegram(
-            "📊 <b>NSE Daily Screener Report</b>\n\n"
-            "⚠️ <b>Market Advisory:</b> No high-conviction entry points are available today. "
-            "Zero stocks met the baseline fundamental, trend, and sector relative strength criteria."
-        )
-        return
-
-    nifty_closes, _ = fetch_yahoo_history("^NSEI", range_str="4mo")
-    lookback_idx = -63 if len(nifty_closes) >= 63 else 0
-    nifty_3m = ((nifty_closes[-1] / nifty_closes[lookback_idx]) - 1) * 100
+    print(f"2/4 {len(shortlist)} stocks passed fast checks. Verifying Nifty RS, 3Q profit consistency & 20D volume...")
+    nifty_3m = fetch_nifty_3m()
 
     p1_rows, p2_rows, p3_rows = [], [], []
     for r in shortlist:
@@ -233,6 +516,7 @@ def run_screener():
             continue
         sym = r["name"]
         try:
+            # Check 20-day volume first (fast)
             _, vols = fetch_yahoo_history(f"{sym}.NS", range_str="2mo")
             if len(vols) < 22:
                 continue
@@ -241,12 +525,22 @@ def run_screener():
             avg_20d_vol = sum(vols[-21:-1]) / 20
             vol_ratio = today_vol / avg_20d_vol if avg_20d_vol > 0 else 0
 
+            # In intraday mode, skip low-volume (<1.0x) stocks before calling quarterly financials
+            if mode == "intraday" and vol_ratio < FALLBACK_VOL_MULT:
+                continue
+
+            # Strict 3-quarter profit consistency + zero-loss + outlier exclusion check
+            if not check_quarterly_profit_consistency(sym):
+                continue
+
+            mcap_cr = int(round(r["market_cap_basic"] / 1e7, 0))
             entry = {
                 "Priority": "",
                 "Symbol": sym,
+                "Cap_Tier": "Small Cap" if mcap_cr < SMALL_CAP_MAX_CR else "Large/Mid Cap",
                 "Sector": r.get("sector") or "Unknown",
                 "Price": round(r["close"], 2),
-                "MCap(Cr)": int(round(r["market_cap_basic"] / 1e7, 0)),
+                "MCap(Cr)": mcap_cr,
                 "ROCE%": round(r["_roce"], 1),
                 "ROE%": round(r["return_on_equity"], 1),
                 "CFO/EBITDA%": round(r["_cfo_ebitda"], 1),
@@ -277,13 +571,64 @@ def run_screener():
     p3_rows.sort(key=lambda x: x["Vol_vs_20D"], reverse=True)
 
     print(
-        f"3/3 Done! Nifty 50 3M Return: {nifty_3m:.1f}% | "
+        f"3/4 Nifty 50 3M: {nifty_3m:.1f}% | "
         f"P1: {len(p1_rows)}, P2: {len(p2_rows)}, P3: {len(p3_rows)}"
     )
 
+    state = load_daily_state(today_str)
+    alerted = state["alerted"]  # {"SYMBOL": highest_rank} -> 1 = P2 (1.0x-1.49x), 2 = P1 (1.5x+)
+
+    # ================= MODE 1: INTRADAY 15-MIN ALERT =================
+    if mode == "intraday":
+        new_p1, new_p2 = [], []
+        upgraded = set()
+
+        for row in p1_rows:
+            sym = row["Symbol"]
+            prev_rank = alerted.get(sym, 0)
+            if prev_rank < 2:  # New entry OR upgraded from P2 (1) to P1 (2)
+                if prev_rank == 1:
+                    upgraded.add(sym)
+                alerted[sym] = 2
+                new_p1.append(row)
+
+        for row in p2_rows:
+            sym = row["Symbol"]
+            prev_rank = alerted.get(sym, 0)
+            if prev_rank < 1:  # Only alert if never seen today (ignore repeats or downgrades from P1)
+                alerted[sym] = 1
+                new_p2.append(row)
+
+        save_daily_state(state)
+
+        if not new_p1 and not new_p2:
+            print("4/4 Intraday: No new >=1.0x entries or priority upgrades. Staying silent.")
+            return
+
+        msg_parts = [
+            f"⚡ <b>NSE Intraday Breakout Alert</b> ({time_str})",
+            f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>",
+        ]
+        if new_p1:
+            msg_parts.append(
+                f"\n🚀 <b>PRIORITY 1: Breakout Picks (Vol ≥ {MIN_VOL_MULT}x)</b> [{len(new_p1)}]"
+                f"{format_stock_lines(new_p1, upgraded)}"
+            )
+        if new_p2:
+            msg_parts.append(
+                f"\n👀 <b>PRIORITY 2: Coiled Watchlist (Vol {FALLBACK_VOL_MULT}x – {MIN_VOL_MULT - 0.01:.2f}x)</b> [{len(new_p2)}]"
+                f"{format_stock_lines(new_p2)}"
+            )
+
+        send_telegram("\n".join(msg_parts))
+        return
+
+    # ================= MODE 2: 3:35 PM FINAL VERDICT =================
+    save_daily_state(state)
+
     if p1_rows or p2_rows:
-        msg = (
-            f"📊 <b>NSE Daily Screener Report</b>\n"
+        verdict_msg = (
+            f"🏁 <b>NSE Final Day Verdict</b> ({today_str} • {time_str})\n"
             f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n\n"
             f"🚀 <b>PRIORITY 1: Breakout Picks (Vol ≥ {MIN_VOL_MULT}x)</b> [{len(p1_rows)}]"
             f"{format_stock_lines(p1_rows)}\n\n"
@@ -292,33 +637,66 @@ def run_screener():
         )
         export_rows = p1_rows + p2_rows
     elif p3_rows:
-        msg = (
-            f"📊 <b>NSE Daily Screener Report</b>\n"
+        verdict_msg = (
+            f"🏁 <b>NSE Final Day Verdict</b> ({today_str} • {time_str})\n"
             f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n\n"
             f"⚠️ <b>Market Advisory:</b> No high-conviction entry points with institutional volume "
-            f"confirmation (≥ {FALLBACK_VOL_MULT}x) are present today. Capital preservation is advised; "
-            f"avoid initiating positions without volume expansion.\n\n"
+            f"confirmation (≥ {FALLBACK_VOL_MULT}x) materialized today. Capital preservation is advised; "
+            f"wait for volume expansion before committing capital.\n\n"
             f"📋 <b>PRIORITY 3: Low-Volume Watchlist (Vol ≥ {WATCHLIST_VOL_MULT}x)</b> [{len(p3_rows)}]\n"
-            f"<i>Passed all 11 fundamental, trend &amp; RS criteria — monitor for future breakout volume:</i>"
+            f"<i>Passed all fundamental, 3Q profit consistency, trend &amp; RS criteria:</i>"
             f"{format_stock_lines(p3_rows)}"
         )
         export_rows = p3_rows
     else:
-        send_telegram(
-            f"📊 <b>NSE Daily Screener Report</b>\n"
+        verdict_msg = (
+            f"🏁 <b>NSE Final Day Verdict</b> ({today_str} • {time_str})\n"
             f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n\n"
             f"⚠️ <b>Market Advisory:</b> No high-conviction entry points are available today. "
-            f"Zero stocks met the baseline fundamental, trend, and relative strength criteria."
+            f"Zero stocks met the baseline fundamental, quarterly profit consistency, trend, and RS criteria."
         )
-        return
+        export_rows = []
 
-    with open("nse_screener_picks.csv", "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(export_rows[0].keys()))
-        writer.writeheader()
-        writer.writerows(export_rows)
+    if export_rows:
+        with open("nse_screener_picks.csv", "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=list(export_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(export_rows)
 
-    send_telegram(msg)
+    # Message 1: Final Day Verdict (always sent)
+    send_telegram(verdict_msg)
+
+    # Message 2: Mainboard IPOs with GMP > 15% (ONLY sent if 1+ match exists)
+    high_gmp_ipos = fetch_high_gmp_mainboard_ipos()
+    if high_gmp_ipos:
+        ipo_lines = [
+            f"🔥 <b>High-GMP Mainboard IPO Alert (GMP &gt; {int(MIN_IPO_GMP_PCT)}%)</b>"
+        ]
+        for ipo in high_gmp_ipos:
+            ipo_lines.append(
+                f"\n• <b>{html.escape(ipo['name'])}</b>\n"
+                f"  GMP: <b>+{ipo['gmp_pct']}%</b> ({html.escape(ipo['gmp_rs'])})\n"
+                f"  Open: {html.escape(ipo['open_date'])} | Close: {html.escape(ipo['close_date'])}"
+            )
+        ipo_lines.append("\n<i>Note: GMP is unofficial grey-market data (sources: gmptoday.in / ipomarket.in).</i>")
+        send_telegram("\n".join(ipo_lines))
+    else:
+        print("No Mainboard IPOs with GMP > 15% today; skipping IPO message.")
+
+    # Message 3: Daily Stock Market & Investing Quote (always sent last)
+    quote_text, quote_author = get_daily_quote(dt)
+    quote_msg = (
+        f"💡 <b>Daily Market Wisdom</b>\n\n"
+        f"<i>“{html.escape(quote_text)}”</i>\n"
+        f"— <b>{html.escape(quote_author)}</b>"
+    )
+    send_telegram(quote_msg)
+    print("4/4 Final verdict sequence completed.")
 
 
 if __name__ == "__main__":
-    run_screener()
+    try:
+        run_screener()
+    except Exception as e:
+        send_telegram(f"❌ <b>NSE Screener Error:</b>\n<code>{html.escape(str(e))}</code>")
+        raise
