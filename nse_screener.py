@@ -24,7 +24,7 @@ RSI_DAILY_MIN       = 50.0
 RSI_DAILY_MAX       = 68.0
 RSI_WEEKLY_MAX      = 75.0
 MIN_VOL_MULT        = 1.5      # Priority 1: Breakout volume target (1.5x+)
-FALLBACK_VOL_MULT   = 1.0      # Priority 2: Coiled volume watchlist (1.0x to 1.49x)
+FALLBACK_VOL_MULT   = 0.0      # Priority 2: Coiled volume watchlist (1.0x to 1.49x)
 WATCHLIST_VOL_MULT  = 0.0      # Priority 3: Low-volume fallback at 3:35 PM only
 
 # Quarterly profit consistency rules
