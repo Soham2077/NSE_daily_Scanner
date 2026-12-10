@@ -6,6 +6,7 @@ import os
 import re
 import statistics
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -46,9 +47,20 @@ MIN_CANDLE_RANGE_POS  = 0.70     # Must trade/close in top 30% of daily High-Low
 Q_MAX_DROP_PCT        = 20.0     # Max allowed drop below adjusted annual quarterly avg (-20%)
 Q_OUTLIER_ABOVE_PCT   = 40.0     # Exclude quarters > +40% above raw annual quarterly avg
 
+# Portfolio & swing-exit rules (2-3 month horizon)
+SL_MIN_PCT            = 5.0      # Initial auto SL never tighter than -5%
+SL_MAX_PCT            = 8.0      # Initial auto SL never wider than -8%
+SL_DEFAULT_PCT        = 7.0      # Fallback SL if 20-EMA unavailable
+EMERGENCY_BELOW_SL_PCT = 5.0     # Emergency alert when price drops 5%+ below active SL
+BREAKEVEN_TRIGGER_PCT = 10.0     # Move SL to breakeven once peak gain reaches +10%
+TRAIL_TRIGGER_PCT     = 15.0     # Activate trailing profit lock once peak gain reaches +15%
+TRAIL_PULLBACK_PCT    = 8.0      # Trail SL at 8% below peak once +15% reached
+SWING_REVIEW_DAYS     = 90       # 3-month holding review alert
+
 # Mainboard IPO GMP rule (3:35 PM final run only)
 MIN_IPO_GMP_PCT       = 15.0     # Only alert Mainboard IPOs strictly above 15% GMP
 STATE_FILE            = "daily_state.json"
+PORTFOLIO_FILE        = "portfolio.json"
 # ==================================================================
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
@@ -132,6 +144,24 @@ def calc_ema(values, period):
     return ema
 
 
+def clean_symbol(raw_sym):
+    sym = raw_sym.strip().upper()
+    if sym.startswith("NSE:"):
+        sym = sym[4:]
+    if sym.endswith(".NS"):
+        sym = sym[:-3]
+    sym = re.sub(r"[^A-Z0-9&-]", "", sym)
+    return sym
+
+
+def parse_price(raw_price):
+    cleaned = re.sub(r"[₹,\s]", "", raw_price.strip())
+    val = float(cleaned)
+    if val <= 0:
+        raise ValueError("Price must be positive")
+    return round(val, 2)
+
+
 def get_earnings_warning(earnings_ts, dt_ist):
     """
     Returns a warning string if scheduled next earnings are within 0..EARNINGS_WARN_DAYS days,
@@ -141,7 +171,7 @@ def get_earnings_warning(earnings_ts, dt_ist):
         return ""
     try:
         ts = float(earnings_ts)
-        if ts > 1e12:  # Handle millisecond timestamps defensively
+        if ts > 1e12:
             ts /= 1000.0
         earn_date = datetime.datetime.fromtimestamp(ts, IST).date()
         days_away = (earn_date - dt_ist.date()).days
@@ -179,13 +209,11 @@ def compute_volume_metrics(raw_vol_ratio, mode, dt_ist, last_bar_date, quote_dt_
 
     today_str = dt_ist.strftime("%Y-%m-%d")
     if last_bar_date != today_str:
-        # Avoid inflating yesterday's full-day volume on holidays or pre-open bars
         return raw_vol_ratio, None
 
     now_mins = (dt_ist.hour * 60 + dt_ist.minute) - (9 * 60 + 15)
     eff_mins = now_mins
 
-    # If Yahoo's quote timestamp is from today's live session, honor its actual lag
     if quote_dt_ist and quote_dt_ist.strftime("%Y-%m-%d") == today_str:
         quote_mins = (quote_dt_ist.hour * 60 + quote_dt_ist.minute) - (9 * 60 + 15)
         if 0 <= quote_mins <= 375:
@@ -208,10 +236,12 @@ def load_daily_state(today_str):
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if data.get("date") == today_str and isinstance(data.get("alerted"), dict):
+                if not isinstance(data.get("emergency_alerted"), dict):
+                    data["emergency_alerted"] = {}
                 return data
         except Exception:
             pass
-    return {"date": today_str, "alerted": {}}
+    return {"date": today_str, "alerted": {}, "emergency_alerted": {}}
 
 
 def save_daily_state(state):
@@ -219,12 +249,48 @@ def save_daily_state(state):
         json.dump(state, f, indent=2)
 
 
-def send_telegram(html_message):
+def load_portfolio():
+    data = {"last_update_id": 0, "users": {}}
+    if os.path.exists(PORTFOLIO_FILE):
+        try:
+            with open(PORTFOLIO_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data["last_update_id"] = int(loaded.get("last_update_id", 0))
+                if isinstance(loaded.get("users"), dict):
+                    data["users"] = loaded["users"]
+        except Exception as e:
+            print(f"Warning loading {PORTFOLIO_FILE}: {e}")
+
+    owner_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if owner_id and owner_id not in data["users"]:
+        data["users"][owner_id] = {
+            "name": "Owner",
+            "active": True,
+            "holdings": {},
+        }
+    return data
+
+
+def save_portfolio(portfolio):
+    with open(PORTFOLIO_FILE, "w", encoding="utf-8") as f:
+        json.dump(portfolio, f, indent=2, sort_keys=True)
+
+
+def get_active_user_ids(portfolio):
+    ids = [uid for uid, info in portfolio.get("users", {}).items() if info.get("active", True)]
+    owner_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not ids and owner_id:
+        ids = [owner_id]
+    return ids
+
+
+def send_telegram(html_message, chat_id=None):
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id:
-        print("Telegram credentials not set; printing message locally:\n", html_message)
-        return
+    target_id = str(chat_id or os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
+    if not token or not target_id:
+        print(f"Telegram credentials not set; printing locally for {target_id}:\n", html_message)
+        return True
 
     api_url = f"https://api.telegram.org/bot{token}/sendMessage"
     lines = html_message.split("\n")
@@ -241,17 +307,30 @@ def send_telegram(html_message):
 
     for chunk in chunks:
         payload = urllib.parse.urlencode({
-            "chat_id": chat_id,
+            "chat_id": target_id,
             "text": chunk,
             "parse_mode": "HTML",
             "disable_web_page_preview": "true",
         }).encode("utf-8")
         req = urllib.request.Request(api_url, data=payload, method="POST")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            if resp.status != 200:
-                print(f"Telegram API warning: HTTP {resp.status}")
-        time.sleep(0.3)
-    print("Sent notification to Telegram!")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status != 200:
+                    print(f"Telegram API warning for {target_id}: HTTP {resp.status}")
+        except urllib.error.HTTPError as e:
+            print(f"Telegram send error for {target_id}: HTTP {e.code} {e.reason}")
+            return False
+        except Exception as e:
+            print(f"Telegram send error for {target_id}: {e}")
+            return False
+        time.sleep(0.25)
+    print(f"Sent notification to Telegram ({target_id})!")
+    return True
+
+
+def broadcast_telegram(html_message, user_ids):
+    for uid in user_ids:
+        send_telegram(html_message, chat_id=uid)
 
 
 def fetch_tv_universe():
@@ -284,6 +363,662 @@ def fetch_tv_universe():
     return rows
 
 
+def fetch_live_prices_batch(symbols):
+    """
+    Fast intraday live-price-only lookup for held stocks.
+    Uses one batch TradingView request with Yahoo Finance fallback for any missing tickers.
+    """
+    unique_syms = sorted({clean_symbol(s) for s in symbols if clean_symbol(s)})
+    prices = {}
+    if not unique_syms:
+        return prices
+
+    try:
+        url = "https://scanner.tradingview.com/india/scan"
+        payload = {
+            "symbols": {"tickers": [f"NSE:{s}" for s in unique_syms]},
+            "columns": ["close"],
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={**HEADERS, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+
+        for item in raw.get("data", []):
+            sym = item.get("s", "").replace("NSE:", "")
+            vals = item.get("d", [])
+            if sym and vals and is_num(vals[0]):
+                prices[sym] = float(vals[0])
+    except Exception as e:
+        print(f"Batch live price TradingView fetch skipped: {e}")
+
+    for sym in unique_syms:
+        if sym in prices:
+            continue
+        try:
+            encoded = urllib.parse.quote(f"{sym}.NS")
+            yh_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range=5d&interval=1d"
+            req = urllib.request.Request(yh_url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            res = data["chart"]["result"][0]
+            rmp = res.get("meta", {}).get("regularMarketPrice")
+            if is_num(rmp):
+                prices[sym] = float(rmp)
+            else:
+                closes = [c for c in res["indicators"]["quote"][0].get("close", []) if is_num(c)]
+                if closes:
+                    prices[sym] = float(closes[-1])
+        except Exception as e:
+            print(f"  [Live price fallback failed] {sym}: {e}")
+
+    return prices
+
+
+def fetch_holding_stats_batch(symbols):
+    """
+    Full daily stats lookup (close, day high, 20-EMA, 50-DMA) for held stocks.
+    Used at 3:35 PM final review and when calculating auto stop-loss on /bought.
+    """
+    unique_syms = sorted({clean_symbol(s) for s in symbols if clean_symbol(s)})
+    stats = {}
+    if not unique_syms:
+        return stats
+
+    try:
+        url = "https://scanner.tradingview.com/india/scan"
+        payload = {
+            "symbols": {"tickers": [f"NSE:{s}" for s in unique_syms]},
+            "columns": ["close", "high", "EMA20", "SMA50"],
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={**HEADERS, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+
+        for item in raw.get("data", []):
+            sym = item.get("s", "").replace("NSE:", "")
+            vals = item.get("d", [])
+            if sym and len(vals) >= 4 and is_num(vals[0]):
+                stats[sym] = {
+                    "close": float(vals[0]),
+                    "high": float(vals[1]) if is_num(vals[1]) else float(vals[0]),
+                    "ema20": float(vals[2]) if is_num(vals[2]) else None,
+                    "sma50": float(vals[3]) if is_num(vals[3]) else None,
+                }
+    except Exception as e:
+        print(f"Batch holding stats TradingView fetch skipped: {e}")
+
+    for sym in unique_syms:
+        if sym in stats and is_num(stats[sym].get("close"), stats[sym].get("ema20")):
+            continue
+        try:
+            encoded = urllib.parse.quote(f"{sym}.NS")
+            yh_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range=4mo&interval=1d"
+            req = urllib.request.Request(yh_url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            res = data["chart"]["result"][0]
+            quote = res["indicators"]["quote"][0]
+            closes = [c for c in quote.get("close", []) if is_num(c)]
+            highs = [h for h in quote.get("high", []) if is_num(h)]
+            if closes:
+                cur_close = float(closes[-1])
+                cur_high = float(highs[-1]) if highs else cur_close
+                ema20 = calc_ema(closes, 20)
+                sma50 = (sum(closes[-50:]) / 50.0) if len(closes) >= 50 else None
+                prev = stats.get(sym, {})
+                stats[sym] = {
+                    "close": prev.get("close", cur_close),
+                    "high": prev.get("high", cur_high),
+                    "ema20": prev.get("ema20") if is_num(prev.get("ema20")) else ema20,
+                    "sma50": prev.get("sma50") if is_num(prev.get("sma50")) else sma50,
+                }
+        except Exception as e:
+            print(f"  [Holding stats fallback failed] {sym}: {e}")
+
+    return stats
+
+
+def calc_initial_stop_loss(buy_price, ema20):
+    """
+    Sets initial SL ~1% below 20-EMA, clamped strictly between -5% and -8% of buy price.
+    Falls back to -7% if 20-EMA is unavailable.
+    """
+    sl_floor = buy_price * (1.0 - SL_MAX_PCT / 100.0)
+    sl_ceil = buy_price * (1.0 - SL_MIN_PCT / 100.0)
+
+    if is_num(ema20) and ema20 > 0:
+        raw_sl = ema20 * 0.99
+        if raw_sl < sl_floor:
+            return round(sl_floor, 2), f"capped -{int(SL_MAX_PCT)}%"
+        if raw_sl > sl_ceil:
+            return round(sl_ceil, 2), f"capped -{int(SL_MIN_PCT)}%"
+        pct = ((raw_sl - buy_price) / buy_price) * 100.0
+        return round(raw_sl, 2), f"20EMA ({pct:.1f}%)"
+
+    return round(buy_price * (1.0 - SL_DEFAULT_PCT / 100.0), 2), f"default -{int(SL_DEFAULT_PCT)}%"
+
+
+def get_help_message():
+    return (
+        "🤖 <b>NSE Screener &amp; Swing Portfolio Bot</b>\n\n"
+        "<b>Commands:</b>\n"
+        "• <code>/bought RELIANCE 1278.80</code> — Track a stock &amp; auto-set stop-loss\n"
+        "• <code>/sold RELIANCE 1350</code> — Close position &amp; stop tracking\n"
+        "• <code>/sl RELIANCE 1240</code> — Manually update your stop-loss\n"
+        "• <code>/holdings</code> — View your live P&amp;L, stop-loss &amp; days held\n"
+        "• <code>/start</code> — Subscribe to all alerts\n"
+        "• <code>/stop</code> — Mute alerts\n\n"
+        "<b>Automatic Exit Protection (2–3 Month Swings):</b>\n"
+        f"• Auto initial SL: 20-EMA based (capped -{int(SL_MIN_PCT)}% to -{int(SL_MAX_PCT)}%)\n"
+        f"• Breakeven lock: SL moves to buy price at +{int(BREAKEVEN_TRIGGER_PCT)}% gain\n"
+        f"• Profit trail: Trails -{int(TRAIL_PULLBACK_PCT)}% below peak (or &lt;20EMA) after +{int(TRAIL_TRIGGER_PCT)}% gain\n"
+        f"• Emergency intraday alert: Fires every 15m if price drops {int(EMERGENCY_BELOW_SL_PCT)}%+ below SL\n"
+        f"• 3-month review: Reminds you at {SWING_REVIEW_DAYS} days held\n\n"
+        "<i>Note: Commands are processed on each scheduled run (every 15m during market hours + 3:35 PM).</i>"
+    )
+
+
+def process_telegram_commands(portfolio, dt_ist):
+    """
+    Polls unread Telegram commands via getUpdates and updates each user's
+    independent portfolio inside portfolio.json.
+    """
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        return False
+
+    offset = int(portfolio.get("last_update_id", 0)) + 1
+    url = f"https://api.telegram.org/bot{token}/getUpdates?offset={offset}&timeout=0"
+    try:
+        req = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        print(f"Telegram getUpdates skipped: {e}")
+        return False
+
+    if not data.get("ok"):
+        return False
+
+    updates = data.get("result", [])
+    if not updates:
+        return False
+
+    today_str = dt_ist.strftime("%Y-%m-%d")
+    changed = False
+
+    for upd in updates:
+        upd_id = upd.get("update_id")
+        if isinstance(upd_id, int) and upd_id > portfolio.get("last_update_id", 0):
+            portfolio["last_update_id"] = upd_id
+            changed = True
+
+        msg = upd.get("message") or upd.get("edited_message")
+        if not isinstance(msg, dict):
+            continue
+        text = (msg.get("text") or "").strip()
+        if not text.startswith("/"):
+            continue
+
+        chat = msg.get("chat") or {}
+        chat_id = str(chat.get("id", "")).strip()
+        if not chat_id:
+            continue
+
+        from_user = msg.get("from") or {}
+        user_name = (
+            from_user.get("first_name")
+            or chat.get("first_name")
+            or chat.get("title")
+            or "Trader"
+        )
+
+        users = portfolio.setdefault("users", {})
+        if chat_id not in users:
+            users[chat_id] = {"name": user_name, "active": True, "holdings": {}}
+            changed = True
+        else:
+            users[chat_id]["name"] = user_name
+            users[chat_id].setdefault("holdings", {})
+
+        user = users[chat_id]
+        parts = text.split()
+        cmd = parts[0].split("@")[0].lower()
+
+        if cmd in ("/start", "/help"):
+            if cmd == "/start" and not user.get("active", True):
+                user["active"] = True
+                changed = True
+            welcome = (
+                f"👋 Welcome <b>{html.escape(user_name)}</b>! You're subscribed to NSE breakout alerts "
+                f"and your personal swing portfolio tracker.\n\n{get_help_message()}"
+                if cmd == "/start"
+                else get_help_message()
+            )
+            send_telegram(welcome, chat_id=chat_id)
+
+        elif cmd == "/stop":
+            user["active"] = False
+            changed = True
+            send_telegram(
+                "🔕 Alerts muted. Send <code>/start</code> anytime to resume screener and portfolio alerts.",
+                chat_id=chat_id,
+            )
+
+        elif cmd == "/bought":
+            if len(parts) < 3:
+                send_telegram(
+                    "⚠️ Usage: <code>/bought SYMBOL PRICE</code>\nExample: <code>/bought RELIANCE 1278.80</code>",
+                    chat_id=chat_id,
+                )
+                continue
+
+            sym = clean_symbol(parts[1])
+            try:
+                buy_price = parse_price(parts[2])
+            except Exception:
+                send_telegram(
+                    f"⚠️ Invalid price: <code>{html.escape(parts[2])}</code>. Example: <code>/bought RELIANCE 1278.80</code>",
+                    chat_id=chat_id,
+                )
+                continue
+
+            if not sym:
+                send_telegram("⚠️ Please enter a valid NSE stock symbol.", chat_id=chat_id)
+                continue
+
+            stats_map = fetch_holding_stats_batch([sym])
+            st = stats_map.get(sym)
+            if not st:
+                send_telegram(
+                    f"⚠️ Couldn't find <b>NSE:{html.escape(sym)}</b>. Check the exact NSE ticker and try again.",
+                    chat_id=chat_id,
+                )
+                continue
+
+            live_price = st["close"]
+            ema20 = st.get("ema20")
+            existing = user["holdings"].get(sym)
+            was_existing = existing is not None
+
+            if was_existing:
+                buy_price = round((existing["buy_price"] + buy_price) / 2.0, 2)
+                buy_date = existing.get("buy_date", today_str)
+                peak_price = round(max(existing.get("peak_price", buy_price), buy_price, live_price), 2)
+            else:
+                buy_date = today_str
+                peak_price = round(max(buy_price, live_price), 2)
+
+            sl_price, sl_src = calc_initial_stop_loss(buy_price, ema20)
+            emerg_price = round(sl_price * (1.0 - EMERGENCY_BELOW_SL_PCT / 100.0), 2)
+
+            user["active"] = True
+            user["holdings"][sym] = {
+                "buy_price": buy_price,
+                "buy_date": buy_date,
+                "stop_loss": sl_price,
+                "sl_source": sl_src,
+                "peak_price": peak_price,
+                "breakeven_done": False,
+                "trail_active": False,
+            }
+            changed = True
+
+            header = (
+                f"🔄 <b>Updated Holding: {html.escape(sym)}</b> (averaged entry)"
+                if was_existing
+                else f"✅ <b>Now Tracking: {html.escape(sym)}</b>"
+            )
+            reply = (
+                f"{header}\n"
+                f"• Buy Price: <b>₹{buy_price}</b> (Live: ₹{live_price:.2f})\n"
+                f"• Auto Stop-Loss: <b>₹{sl_price}</b> <i>({html.escape(sl_src)})</i>\n"
+                f"• Intraday Emergency Alert: <b>≤ ₹{emerg_price}</b> (-{int(EMERGENCY_BELOW_SL_PCT)}% below SL)\n"
+                f"• Breakeven Lock at +{int(BREAKEVEN_TRIGGER_PCT)}%: ₹{round(buy_price * (1 + BREAKEVEN_TRIGGER_PCT / 100), 2)}\n"
+                f"• Profit Trail starts at +{int(TRAIL_TRIGGER_PCT)}%: ₹{round(buy_price * (1 + TRAIL_TRIGGER_PCT / 100), 2)}\n\n"
+                f"<i>Use <code>/sl {html.escape(sym)} PRICE</code> to adjust SL or "
+                f"<code>/sold {html.escape(sym)} PRICE</code> when you exit.</i>"
+            )
+            send_telegram(reply, chat_id=chat_id)
+
+        elif cmd == "/sl":
+            if len(parts) < 3:
+                send_telegram(
+                    "⚠️ Usage: <code>/sl SYMBOL PRICE</code>\nExample: <code>/sl RELIANCE 1240</code>",
+                    chat_id=chat_id,
+                )
+                continue
+
+            sym = clean_symbol(parts[1])
+            if sym not in user["holdings"]:
+                send_telegram(
+                    f"⚠️ <b>{html.escape(sym)}</b> is not in your tracked holdings. Add it first with <code>/bought</code>.",
+                    chat_id=chat_id,
+                )
+                continue
+
+            try:
+                new_sl = parse_price(parts[2])
+            except Exception:
+                send_telegram(f"⚠️ Invalid stop-loss price: <code>{html.escape(parts[2])}</code>", chat_id=chat_id)
+                continue
+
+            user["holdings"][sym]["stop_loss"] = new_sl
+            user["holdings"][sym]["sl_source"] = "manual"
+            changed = True
+
+            emerg_price = round(new_sl * (1.0 - EMERGENCY_BELOW_SL_PCT / 100.0), 2)
+            send_telegram(
+                f"🛡️ <b>Stop-Loss Updated: {html.escape(sym)}</b>\n"
+                f"• New Stop-Loss: <b>₹{new_sl}</b> (manual)\n"
+                f"• Intraday Emergency Alert: <b>≤ ₹{emerg_price}</b>",
+                chat_id=chat_id,
+            )
+
+        elif cmd == "/sold":
+            if len(parts) < 2:
+                send_telegram(
+                    "⚠️ Usage: <code>/sold SYMBOL PRICE</code>\nExample: <code>/sold RELIANCE 1350</code>",
+                    chat_id=chat_id,
+                )
+                continue
+
+            sym = clean_symbol(parts[1])
+            if sym not in user["holdings"]:
+                send_telegram(
+                    f"ℹ️ <b>{html.escape(sym)}</b> is not currently in your holdings.",
+                    chat_id=chat_id,
+                )
+                continue
+
+            holding = user["holdings"].pop(sym)
+            changed = True
+
+            sell_price = None
+            if len(parts) >= 3:
+                try:
+                    sell_price = parse_price(parts[2])
+                except Exception:
+                    sell_price = None
+
+            if sell_price is None:
+                live_map = fetch_live_prices_batch([sym])
+                sell_price = round(live_map[sym], 2) if sym in live_map else holding["buy_price"]
+
+            buy_price = holding["buy_price"]
+            pnl_pct = ((sell_price - buy_price) / buy_price) * 100.0
+            try:
+                days_held = (dt_ist.date() - datetime.date.fromisoformat(holding["buy_date"])).days
+            except Exception:
+                days_held = 0
+
+            emoji = "🎉" if pnl_pct >= 0 else "📉"
+            sign = "+" if pnl_pct >= 0 else ""
+            send_telegram(
+                f"{emoji} <b>Closed Position: {html.escape(sym)}</b>\n"
+                f"• Buy: ₹{buy_price} → Sell: <b>₹{sell_price}</b>\n"
+                f"• Realized P&amp;L: <b>{sign}{pnl_pct:.2f}%</b> | Held: {days_held}d\n"
+                f"<i>Stopped tracking {html.escape(sym)} for your portfolio.</i>",
+                chat_id=chat_id,
+            )
+
+        elif cmd == "/holdings":
+            holdings = user.get("holdings", {})
+            if not holdings:
+                send_telegram(
+                    "📂 You have no tracked holdings yet.\n"
+                    "Add one with <code>/bought RELIANCE 1278.80</code>.",
+                    chat_id=chat_id,
+                )
+                continue
+
+            live_map = fetch_live_prices_batch(list(holdings.keys()))
+            lines = [f"📊 <b>Your Tracked Holdings</b> ({len(holdings)})"]
+            for sym, h in sorted(holdings.items()):
+                buy_p = h["buy_price"]
+                sl_p = h["stop_loss"]
+                emerg_p = round(sl_p * (1.0 - EMERGENCY_BELOW_SL_PCT / 100.0), 2)
+                live_p = live_map.get(sym)
+                try:
+                    days = (dt_ist.date() - datetime.date.fromisoformat(h["buy_date"])).days
+                except Exception:
+                    days = 0
+
+                if is_num(live_p):
+                    pnl = ((live_p - buy_p) / buy_p) * 100.0
+                    sign = "+" if pnl >= 0 else ""
+                    price_str = f"Live: <b>₹{live_p:.2f}</b> ({sign}{pnl:.1f}%)"
+                else:
+                    price_str = "Live: N/A"
+
+                lines.append(
+                    f"\n• <b>{html.escape(sym)}</b> ({days}d held)\n"
+                    f"  Buy: ₹{buy_p} | {price_str}\n"
+                    f"  SL: <b>₹{sl_p}</b> <i>({html.escape(h.get('sl_source', 'auto'))})</i> | "
+                    f"Emerg: ₹{emerg_p} | Peak: ₹{h.get('peak_price', buy_p)}"
+                )
+            send_telegram("\n".join(lines), chat_id=chat_id)
+
+        else:
+            send_telegram(
+                f"❓ Unknown command <code>{html.escape(cmd)}</code>.\nSend <code>/help</code> to see available commands.",
+                chat_id=chat_id,
+            )
+
+    return changed
+
+
+def evaluate_intraday_emergencies(portfolio, state):
+    """
+    Intraday 15-minute live-price-only check across all active users' holdings.
+    Triggers Emergency Sell strictly when live_price <= stop_loss * (1 - 5%).
+    Returns {chat_id: [alert_dict, ...]} for newly triggered emergencies today.
+    """
+    active_ids = get_active_user_ids(portfolio)
+    all_syms = set()
+    for uid in active_ids:
+        holdings = portfolio.get("users", {}).get(uid, {}).get("holdings", {})
+        all_syms.update(holdings.keys())
+
+    if not all_syms:
+        return {}
+
+    live_prices = fetch_live_prices_batch(list(all_syms))
+    emerg_state = state.setdefault("emergency_alerted", {})
+    user_alerts = {}
+
+    for uid in active_ids:
+        holdings = portfolio.get("users", {}).get(uid, {}).get("holdings", {})
+        if not holdings:
+            continue
+
+        already_sent = set(emerg_state.get(uid, []))
+        triggered = []
+
+        for sym, h in sorted(holdings.items()):
+            if sym in already_sent:
+                continue
+            price = live_prices.get(sym)
+            if not is_num(price):
+                continue
+
+            sl = h["stop_loss"]
+            emerg_level = round(sl * (1.0 - EMERGENCY_BELOW_SL_PCT / 100.0), 2)
+            if price <= emerg_level:
+                buy_p = h["buy_price"]
+                pnl_pct = ((price - buy_p) / buy_p) * 100.0
+                below_sl_pct = ((price - sl) / sl) * 100.0
+                triggered.append({
+                    "symbol": sym,
+                    "price": round(price, 2),
+                    "buy_price": buy_p,
+                    "stop_loss": sl,
+                    "emerg_level": emerg_level,
+                    "pnl_pct": round(pnl_pct, 1),
+                    "below_sl_pct": round(below_sl_pct, 1),
+                })
+                already_sent.add(sym)
+
+        if triggered:
+            emerg_state[uid] = sorted(already_sent)
+            user_alerts[uid] = triggered
+
+    return user_alerts
+
+
+def format_intraday_emergency_block(alerts):
+    lines = [
+        f"\n🚨 <b>EMERGENCY SELL ALERT (≥ {int(EMERGENCY_BELOW_SL_PCT)}% Below Stop-Loss)</b>"
+    ]
+    for a in alerts:
+        sign = "+" if a["pnl_pct"] >= 0 else ""
+        lines.append(
+            f"\n• <b>{html.escape(a['symbol'])}</b> — <b>EXIT IMMEDIATELY</b>\n"
+            f"  Live: <b>₹{a['price']}</b> ({a['below_sl_pct']:.1f}% below SL ₹{a['stop_loss']})\n"
+            f"  Buy: ₹{a['buy_price']} | P&amp;L: <b>{sign}{a['pnl_pct']:.1f}%</b>\n"
+            f"  <i>Send <code>/sold {html.escape(a['symbol'])} {a['price']}</code> once exited.</i>"
+        )
+    return "".join(lines)
+
+
+def evaluate_final_holdings(portfolio, dt_ist):
+    """
+    3:35 PM full daily evaluation across all active users' holdings.
+    Updates peak prices and trailing stop-losses, and returns:
+      (user_exit_blocks: {uid: html_str}, portfolio_changed: bool)
+    Only attaches a block to a user's Final Day Verdict when at least one sell/review trigger fires.
+    """
+    active_ids = get_active_user_ids(portfolio)
+    all_syms = set()
+    for uid in active_ids:
+        holdings = portfolio.get("users", {}).get(uid, {}).get("holdings", {})
+        all_syms.update(holdings.keys())
+
+    if not all_syms:
+        return {}, False
+
+    stats_map = fetch_holding_stats_batch(list(all_syms))
+    user_blocks = {}
+    portfolio_changed = False
+
+    for uid in active_ids:
+        holdings = portfolio.get("users", {}).get(uid, {}).get("holdings", {})
+        if not holdings:
+            continue
+
+        triggers = []
+        for sym, h in sorted(holdings.items()):
+            st = stats_map.get(sym)
+            if not st or not is_num(st.get("close")):
+                continue
+
+            close = round(st["close"], 2)
+            day_high = st.get("high") if is_num(st.get("high")) else close
+            ema20 = st.get("ema20")
+            sma50 = st.get("sma50")
+            buy_p = h["buy_price"]
+
+            old_peak = h.get("peak_price", buy_p)
+            new_peak = round(max(old_peak, close, day_high), 2)
+            if new_peak > old_peak:
+                h["peak_price"] = new_peak
+                portfolio_changed = True
+
+            pnl_pct = ((close - buy_p) / buy_p) * 100.0
+            peak_gain_pct = ((new_peak - buy_p) / buy_p) * 100.0
+            try:
+                days_held = (dt_ist.date() - datetime.date.fromisoformat(h["buy_date"])).days
+            except Exception:
+                days_held = 0
+
+            # Auto-upgrade SL to breakeven at +10% peak gain (never lowers SL)
+            if peak_gain_pct >= BREAKEVEN_TRIGGER_PCT and not h.get("breakeven_done"):
+                h["breakeven_done"] = True
+                if h["stop_loss"] < buy_p:
+                    h["stop_loss"] = round(buy_p, 2)
+                    h["sl_source"] = f"breakeven (+{int(BREAKEVEN_TRIGGER_PCT)}%)"
+                portfolio_changed = True
+
+            # Auto-trail SL at -8% below peak once +15% peak gain is reached
+            if peak_gain_pct >= TRAIL_TRIGGER_PCT:
+                if not h.get("trail_active"):
+                    h["trail_active"] = True
+                    portfolio_changed = True
+                trail_sl = round(new_peak * (1.0 - TRAIL_PULLBACK_PCT / 100.0), 2)
+                if trail_sl > h["stop_loss"]:
+                    h["stop_loss"] = trail_sl
+                    h["sl_source"] = f"trail -{int(TRAIL_PULLBACK_PCT)}% peak"
+                    portfolio_changed = True
+
+            sl = h["stop_loss"]
+            emerg_level = round(sl * (1.0 - EMERGENCY_BELOW_SL_PCT / 100.0), 2)
+
+            action = None
+            reason = ""
+            if close <= emerg_level:
+                below_sl = ((close - sl) / sl) * 100.0
+                action = "🚨 EMERGENCY SELL"
+                reason = f"Closed {below_sl:.1f}% below SL ₹{sl}"
+            elif peak_gain_pct >= TRAIL_TRIGGER_PCT and (close <= sl or (is_num(ema20) and close < ema20)):
+                action = "💰 SELL — Lock Profit"
+                if close <= sl:
+                    reason = f"Pullback hit trailing SL ₹{sl} (Peak: ₹{new_peak}, +{peak_gain_pct:.1f}%)"
+                else:
+                    reason = f"Closed below 20-EMA (₹{ema20:.2f}) after +{peak_gain_pct:.1f}% rally"
+            elif close <= sl:
+                action = "🛑 SELL — Stop-Loss Hit"
+                reason = f"Closed at/below SL ₹{sl} ({h.get('sl_source', 'auto')})"
+            elif days_held >= SWING_REVIEW_DAYS:
+                trend_bits = []
+                if is_num(ema20):
+                    trend_bits.append("above 20EMA" if close > ema20 else "below 20EMA")
+                if is_num(sma50):
+                    trend_bits.append("above 50DMA" if close > sma50 else "below 50DMA")
+                trend_str = ", ".join(trend_bits) if trend_bits else "review trend"
+                action = f"🗓️ 3-MONTH REVIEW ({days_held}d)"
+                reason = f"Target horizon reached ({trend_str}; Peak +{peak_gain_pct:.1f}%)"
+
+            if action:
+                triggers.append({
+                    "symbol": sym,
+                    "action": action,
+                    "reason": reason,
+                    "close": close,
+                    "buy_price": buy_p,
+                    "pnl_pct": round(pnl_pct, 1),
+                    "days_held": days_held,
+                })
+
+        if triggers:
+            user_blocks[uid] = format_final_portfolio_block(triggers)
+
+    return user_blocks, portfolio_changed
+
+
+def format_final_portfolio_block(triggers):
+    lines = ["\n\n💼 <b>YOUR PORTFOLIO ACTION SIGNALS</b>"]
+    for t in triggers:
+        sign = "+" if t["pnl_pct"] >= 0 else ""
+        lines.append(
+            f"\n• <b>{html.escape(t['symbol'])}</b> — <b>{html.escape(t['action'])}</b>\n"
+            f"  Close: <b>₹{t['close']}</b> | Buy: ₹{t['buy_price']} | "
+            f"P&amp;L: <b>{sign}{t['pnl_pct']:.1f}%</b> ({t['days_held']}d)\n"
+            f"  Reason: <i>{html.escape(t['reason'])}</i>\n"
+            f"  <i>Send <code>/sold {html.escape(t['symbol'])} {t['close']}</code> after selling.</i>"
+        )
+    return "".join(lines)
+
+
 def fetch_market_regime():
     """
     Fetches Nifty 50 (3M return, close, 20-EMA, 50-DMA) and India VIX in one
@@ -292,7 +1027,6 @@ def fetch_market_regime():
     """
     nifty_close = nifty_ema20 = nifty_sma50 = nifty_3m = vix = None
 
-    # Primary: single TradingView request for both Nifty 50 and India VIX
     try:
         url = "https://scanner.tradingview.com/india/scan"
         payload = {
@@ -321,7 +1055,6 @@ def fetch_market_regime():
     except Exception as e:
         print(f"TradingView market regime fetch skipped: {e}")
 
-    # Fallback 1: Yahoo Finance ^NSEI if any Nifty metric is missing
     if not is_num(nifty_3m, nifty_close, nifty_ema20, nifty_sma50):
         try:
             encoded = urllib.parse.quote("^NSEI")
@@ -352,7 +1085,6 @@ def fetch_market_regime():
     if nifty_3m is None:
         raise RuntimeError("Unable to fetch Nifty 50 3M return from TradingView or Yahoo Finance.")
 
-    # Fallback 2: Yahoo Finance ^INDIAVIX if VIX is missing
     if vix is None:
         try:
             encoded = urllib.parse.quote("^INDIAVIX")
@@ -462,7 +1194,6 @@ def check_breakout_candle_quality(latest_candle, prev_close=None):
     span = h - l
 
     if span <= 0:
-        # Handles upper-circuit lock where Open == High == Low == Close > previous close
         if prev_close is not None and c > prev_close:
             return True, 100, "upper-circuit lock"
         return False, 0, "flat/zero-range candle"
@@ -538,10 +1269,7 @@ def check_quarterly_profit_consistency(symbol):
         print(f"  [3Q skipped] {symbol}: fewer than 3 quarters found")
         return False
 
-    # Inspect trailing 4 quarters (1 full year) if available, otherwise last 3
     q_year = quarters[-4:] if len(quarters) >= 4 else quarters[-3:]
-
-    # Rule: Even a single quarter in loss disqualifies the stock
     if any(q <= 0 for q in q_year):
         return False
 
@@ -549,12 +1277,10 @@ def check_quarterly_profit_consistency(symbol):
     if raw_avg <= 0:
         return False
 
-    # Exclude exceptional upside outlier quarters (> +40% above raw annual average)
     outlier_cap = raw_avg * (1.0 + Q_OUTLIER_ABOVE_PCT / 100.0)
     normal_quarters = [q for q in q_year if q <= outlier_cap]
     adj_avg = (sum(normal_quarters) / len(normal_quarters)) if normal_quarters else raw_avg
 
-    # Verify the previous 3 quarters stay within -20% of the adjusted average and remain profitable
     floor_val = adj_avg * (1.0 - Q_MAX_DROP_PCT / 100.0)
     last_3 = q_year[-3:]
     return all(q > 0 and q >= floor_val for q in last_3)
@@ -596,9 +1322,14 @@ def format_stock_lines(rows, upgraded_symbols=None):
     return "".join(lines)
 
 
-def send_dummy_intraday_test(dt_ist, time_str):
-    """Sends a sample intraday alert to verify Telegram formatting without touching live cache."""
+def send_dummy_full_test(dt_ist, time_str):
+    """
+    Tests ALL features (Intraday Breakout + Emergency Sell + Final Verdict Portfolio Exits + Commands)
+    sending strictly to owner TELEGRAM_CHAT_ID without modifying daily_state.json or portfolio.json.
+    """
+    today_str = dt_ist.strftime("%Y-%m-%d")
     sample_earn_date = (dt_ist + datetime.timedelta(days=3)).strftime("%d %b").lstrip("0")
+
     dummy_p1 = [
         {
             "Symbol": "TESTLARGE",
@@ -651,19 +1382,84 @@ def send_dummy_intraday_test(dt_ist, time_str):
             "Earnings_Warn": "",
         },
     ]
+    dummy_emergencies = [
+        {
+            "symbol": "TESTCRASH",
+            "price": 1125.00,
+            "buy_price": 1278.80,
+            "stop_loss": 1200.00,
+            "emerg_level": 1140.00,
+            "pnl_pct": -12.0,
+            "below_sl_pct": -6.2,
+        }
+    ]
 
-    msg = (
-        f"🧪 <b>[TEST MODE] NSE Intraday Breakout Alert</b> ({time_str})\n"
-        f"<i>Dummy sample data — live deduplication cache was not modified.</i>\n"
+    # Test Message 1: Intraday Breakout + Intraday Emergency Sell
+    msg_intraday = (
+        f"🧪 <b>[TEST 1/2] NSE Intraday Breakout + Emergency Alert</b> ({time_str})\n"
+        f"<i>Dummy preview only — live cache &amp; portfolio.json were NOT modified.</i>\n"
         f"Nifty 50 3M Return: <b>10.5%</b>\n"
         f"Regime: <b>🟢 RISK-ON</b> | Nifty &gt; 20EMA &amp; 50DMA | VIX: 13.8\n\n"
         f"🚀 <b>PRIORITY 1: Breakout Picks (Vol/Pace ≥ {MIN_VOL_MULT}x)</b> [{len(dummy_p1)}]"
         f"{format_stock_lines(dummy_p1, upgraded_symbols={'TESTSMALL1'})}\n\n"
         f"👀 <b>PRIORITY 2: Coiled Watchlist (Vol/Pace {FALLBACK_VOL_MULT}x – {MIN_VOL_MULT - 0.01:.2f}x)</b> [{len(dummy_p2)}]"
-        f"{format_stock_lines(dummy_p2)}"
+        f"{format_stock_lines(dummy_p2)}\n"
+        f"{format_intraday_emergency_block(dummy_emergencies)}"
     )
-    send_telegram(msg)
-    print("Dummy intraday test alert sent successfully.")
+    send_telegram(msg_intraday)
+
+    # Test Message 2: Final Day Verdict + All 4 Portfolio Exit Signals
+    dummy_final_triggers = [
+        {
+            "symbol": "TESTCRASH",
+            "action": "🚨 EMERGENCY SELL",
+            "reason": "Closed -6.2% below SL ₹1200.0",
+            "close": 1125.0,
+            "buy_price": 1278.8,
+            "pnl_pct": -12.0,
+            "days_held": 18,
+        },
+        {
+            "symbol": "TESTWINNER",
+            "action": "💰 SELL — Lock Profit",
+            "reason": "Pullback hit trailing SL ₹1656.0 (Peak: ₹1800.0, +20.0%)",
+            "close": 1648.5,
+            "buy_price": 1500.0,
+            "pnl_pct": 9.9,
+            "days_held": 46,
+        },
+        {
+            "symbol": "TESTSTOP",
+            "action": "🛑 SELL — Stop-Loss Hit",
+            "reason": "Closed at/below SL ₹465.0 (20EMA (-7.0%))",
+            "close": 462.2,
+            "buy_price": 500.0,
+            "pnl_pct": -7.6,
+            "days_held": 11,
+        },
+        {
+            "symbol": "TESTSWING",
+            "action": "🗓️ 3-MONTH REVIEW (91d)",
+            "reason": "Target horizon reached (above 20EMA, above 50DMA; Peak +28.4%)",
+            "close": 2480.0,
+            "buy_price": 2000.0,
+            "pnl_pct": 24.0,
+            "days_held": 91,
+        },
+    ]
+
+    msg_final = (
+        f"🧪 <b>[TEST 2/2] NSE Final Day Verdict + Portfolio Exits</b> ({today_str} • {time_str})\n"
+        f"Nifty 50 3M Return: <b>10.5%</b>\n"
+        f"Regime: <b>🟢 RISK-ON</b> | Nifty &gt; 20EMA &amp; 50DMA | VIX: 13.8\n\n"
+        f"🚀 <b>PRIORITY 1: Breakout Picks (Vol ≥ {MIN_VOL_MULT}x)</b> [1]"
+        f"{format_stock_lines([dummy_p1[0]])}"
+        f"{format_final_portfolio_block(dummy_final_triggers)}\n\n"
+        f"💬 <i>To test live commands now, message <code>/bought RELIANCE 1278.80</code> or "
+        f"<code>/holdings</code> in Telegram and run workflow mode <code>sync_commands</code>.</i>"
+    )
+    send_telegram(msg_final)
+    print("Full dummy test sequence (2 messages) sent to owner successfully.")
 
 
 def fetch_high_gmp_mainboard_ipos():
@@ -673,7 +1469,6 @@ def fetch_high_gmp_mainboard_ipos():
     """
     found = {}
 
-    # Source 1: gmptoday.in free public JSON feed
     try:
         req = urllib.request.Request("https://gmptoday.in/api/gmp.json", headers=HEADERS)
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -706,7 +1501,6 @@ def fetch_high_gmp_mainboard_ipos():
     except Exception as e:
         print(f"gmptoday.in IPO check skipped: {e}")
 
-    # Source 2: ipomarket.in Mainboard GMP table
     try:
         req = urllib.request.Request("https://www.ipomarket.in/gmp", headers=HEADERS)
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -772,10 +1566,21 @@ def run_screener():
     mode = os.environ.get("RUN_MODE", "auto").strip().lower()
     bypass_hours = os.environ.get("BYPASS_HOURS", "false").strip().lower() == "true"
 
-    # One-click dummy intraday format test
+    # One-click full visual test (owner only; no cache/portfolio edits)
     if mode == "test_intraday":
-        print(f"[{time_str}] Mode: TEST_INTRADAY | Sending dummy intraday sample to Telegram...")
-        send_dummy_intraday_test(dt, time_str)
+        print(f"[{time_str}] Mode: TEST_INTRADAY | Sending full feature test to owner...")
+        send_dummy_full_test(dt, time_str)
+        return
+
+    # Load multi-user portfolio and process any unread Telegram commands immediately
+    portfolio = load_portfolio()
+    portfolio_changed = process_telegram_commands(portfolio, dt)
+    if portfolio_changed or not os.path.exists(PORTFOLIO_FILE):
+        save_portfolio(portfolio)
+        portfolio_changed = False
+
+    if mode == "sync_commands":
+        print(f"[{time_str}] Mode: SYNC_COMMANDS | Processed Telegram commands and exited.")
         return
 
     if mode == "auto":
@@ -788,7 +1593,11 @@ def run_screener():
             print(f"[{time_str}] Outside NSE market hours (09:15–15:30 IST). Exiting silently.")
             return
 
-    print(f"[{time_str}] Mode: {mode.upper()} | 1/4 Fetching NSE ₹{MIN_MCAP_CR:,} Cr+ universe...")
+    active_user_ids = get_active_user_ids(portfolio)
+    print(
+        f"[{time_str}] Mode: {mode.upper()} | Active Users: {len(active_user_ids)} | "
+        f"1/4 Fetching NSE ₹{MIN_MCAP_CR:,} Cr+ universe..."
+    )
     universe = fetch_tv_universe()
 
     sector_buckets = {}
@@ -881,7 +1690,6 @@ def run_screener():
             print(f"  [Failed Nifty RS] {sym}: 3M={r['Perf.3M']:.1f}% <= Nifty {nifty_3m:.1f}%")
             continue
         try:
-            # Check 20-day volume and daily OHLC candle (single Yahoo call)
             vols, latest_candle, prev_close, last_bar_date, quote_dt_ist = fetch_yahoo_history(
                 f"{sym}.NS", range_str="2mo"
             )
@@ -902,12 +1710,10 @@ def run_screener():
                 else f"Vol={raw_vol_ratio:.2f}x"
             )
 
-            # In intraday mode, skip stocks below 1.0x effective volume before extra checks
             if mode == "intraday" and eff_vol_ratio < FALLBACK_VOL_MULT:
                 print(f"  [Below Vol] {sym}: {vol_log} < {FALLBACK_VOL_MULT}x")
                 continue
 
-            # Breakout candle quality filter for P1 & P2 (green candle + top 30% of High-Low range)
             candle_ok, candle_pos_pct, candle_reason = check_breakout_candle_quality(
                 latest_candle, prev_close
             )
@@ -915,7 +1721,6 @@ def run_screener():
                 print(f"  [Failed Candle] {sym} ({vol_log}): {candle_reason}")
                 continue
 
-            # Strict 3-quarter profit consistency + zero-loss + outlier exclusion check
             if not check_quarterly_profit_consistency(sym):
                 print(f"  [Failed 3Q Profit] {sym} ({vol_log})")
                 continue
@@ -969,7 +1774,7 @@ def run_screener():
     )
 
     state = load_daily_state(today_str)
-    alerted = state["alerted"]  # {"SYMBOL": highest_rank} -> 1 = P2 (1.0x-1.49x), 2 = P1 (1.5x+)
+    alerted = state["alerted"]
 
     # ================= MODE 1: INTRADAY 15-MIN ALERT =================
     if mode == "intraday":
@@ -979,7 +1784,7 @@ def run_screener():
         for row in p1_rows:
             sym = row["Symbol"]
             prev_rank = alerted.get(sym, 0)
-            if prev_rank < 2:  # New entry OR upgraded from P2 (1) to P1 (2)
+            if prev_rank < 2:
                 if prev_rank == 1:
                     upgraded.add(sym)
                 alerted[sym] = 2
@@ -988,40 +1793,58 @@ def run_screener():
         for row in p2_rows:
             sym = row["Symbol"]
             prev_rank = alerted.get(sym, 0)
-            if prev_rank < 1:  # Only alert if never seen today (ignore repeats or downgrades from P1)
+            if prev_rank < 1:
                 alerted[sym] = 1
                 new_p2.append(row)
 
+        # Live-price-only emergency check across all users' holdings
+        user_emergencies = evaluate_intraday_emergencies(portfolio, state)
         save_daily_state(state)
 
-        if not new_p1 and not new_p2:
-            print("4/4 Intraday: No new >=1.0x entries or priority upgrades. Staying silent.")
+        has_breakouts = bool(new_p1 or new_p2)
+        if not has_breakouts and not user_emergencies:
+            print("4/4 Intraday: No new >=1.0x entries, priority upgrades, or portfolio emergencies. Staying silent.")
             return
 
-        msg_parts = [
-            f"⚡ <b>NSE Intraday Breakout Alert</b> ({time_str})",
-            f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>",
-            regime_html,
-        ]
-        if new_p1:
-            msg_parts.append(
-                f"\n🚀 <b>PRIORITY 1: Breakout Picks (Vol/Pace ≥ {MIN_VOL_MULT}x)</b> [{len(new_p1)}]"
-                f"{format_stock_lines(new_p1, upgraded)}"
-            )
-        if new_p2:
-            msg_parts.append(
-                f"\n👀 <b>PRIORITY 2: Coiled Watchlist (Vol/Pace {FALLBACK_VOL_MULT}x – {MIN_VOL_MULT - 0.01:.2f}x)</b> [{len(new_p2)}]"
-                f"{format_stock_lines(new_p2)}"
-            )
+        breakout_body = ""
+        if has_breakouts:
+            parts = [
+                f"⚡ <b>NSE Intraday Breakout Alert</b> ({time_str})",
+                f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>",
+                regime_html,
+            ]
+            if new_p1:
+                parts.append(
+                    f"\n🚀 <b>PRIORITY 1: Breakout Picks (Vol/Pace ≥ {MIN_VOL_MULT}x)</b> [{len(new_p1)}]"
+                    f"{format_stock_lines(new_p1, upgraded)}"
+                )
+            if new_p2:
+                parts.append(
+                    f"\n👀 <b>PRIORITY 2: Coiled Watchlist (Vol/Pace {FALLBACK_VOL_MULT}x – {MIN_VOL_MULT - 0.01:.2f}x)</b> [{len(new_p2)}]"
+                    f"{format_stock_lines(new_p2)}"
+                )
+            breakout_body = "\n".join(parts)
 
-        send_telegram("\n".join(msg_parts))
+        for uid in active_user_ids:
+            emerg_list = user_emergencies.get(uid)
+            if has_breakouts and emerg_list:
+                combined = f"{breakout_body}\n{format_intraday_emergency_block(emerg_list)}"
+                send_telegram(combined, chat_id=uid)
+            elif has_breakouts:
+                send_telegram(breakout_body, chat_id=uid)
+            elif emerg_list:
+                solo_emerg = (
+                    f"⚡ <b>NSE Intraday Portfolio Alert</b> ({time_str})"
+                    f"{format_intraday_emergency_block(emerg_list)}"
+                )
+                send_telegram(solo_emerg, chat_id=uid)
         return
 
     # ================= MODE 2: 3:35 PM FINAL VERDICT =================
     save_daily_state(state)
 
     if p1_rows or p2_rows:
-        verdict_msg = (
+        verdict_base = (
             f"🏁 <b>NSE Final Day Verdict</b> ({today_str} • {time_str})\n"
             f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n"
             f"{regime_html}\n\n"
@@ -1032,7 +1855,7 @@ def run_screener():
         )
         export_rows = p1_rows + p2_rows
     elif p3_rows:
-        verdict_msg = (
+        verdict_base = (
             f"🏁 <b>NSE Final Day Verdict</b> ({today_str} • {time_str})\n"
             f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n"
             f"{regime_html}\n\n"
@@ -1045,7 +1868,7 @@ def run_screener():
         )
         export_rows = p3_rows
     else:
-        verdict_msg = (
+        verdict_base = (
             f"🏁 <b>NSE Final Day Verdict</b> ({today_str} • {time_str})\n"
             f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n"
             f"{regime_html}\n\n"
@@ -1060,8 +1883,15 @@ def run_screener():
             writer.writeheader()
             writer.writerows(export_rows)
 
-    # Message 1: Final Day Verdict (always sent)
-    send_telegram(verdict_msg)
+    # Full daily stats check for all active users' holdings (updates peaks & trailing SL)
+    user_exit_blocks, holdings_updated = evaluate_final_holdings(portfolio, dt)
+    if holdings_updated:
+        save_portfolio(portfolio)
+
+    # Message 1: Final Day Verdict (personalized per user if any portfolio exit triggers fired)
+    for uid in active_user_ids:
+        personal_msg = verdict_base + user_exit_blocks.get(uid, "")
+        send_telegram(personal_msg, chat_id=uid)
 
     # Message 2: Mainboard IPOs with GMP > 15% (ONLY sent if 1+ match exists)
     high_gmp_ipos = fetch_high_gmp_mainboard_ipos()
@@ -1076,7 +1906,7 @@ def run_screener():
                 f"  Open: {html.escape(ipo['open_date'])} | Close: {html.escape(ipo['close_date'])}"
             )
         ipo_lines.append("\n<i>Note: GMP is unofficial grey-market data (sources: gmptoday.in / ipomarket.in).</i>")
-        send_telegram("\n".join(ipo_lines))
+        broadcast_telegram("\n".join(ipo_lines), active_user_ids)
     else:
         print("No Mainboard IPOs with GMP > 15% today; skipping IPO message.")
 
@@ -1087,7 +1917,7 @@ def run_screener():
         f"<i>“{html.escape(quote_text)}”</i>\n"
         f"— <b>{html.escape(quote_author)}</b>"
     )
-    send_telegram(quote_msg)
+    broadcast_telegram(quote_msg, active_user_ids)
     print("4/4 Final verdict sequence completed.")
 
 
