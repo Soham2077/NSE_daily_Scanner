@@ -27,6 +27,10 @@ MIN_VOL_MULT         = 1.5      # Priority 1: Breakout volume target (1.5x+)
 FALLBACK_VOL_MULT    = 1.0      # Priority 2: Coiled volume watchlist (1.0x to 1.49x)
 WATCHLIST_VOL_MULT   = 0.0      # Priority 3: Low-volume fallback at 3:35 PM only
 
+# Intraday volume pace projection (applies only during intraday market hours)
+USE_INTRADAY_VOL_PACE = True    # Project full-day volume using NSE U-shaped curve
+VOL_PACE_START_MIN    = 30      # Start projecting 30 mins after open (9:45 AM IST)
+
 # Breakout candle quality rules (applies to P1 & P2 volume alerts)
 REQUIRE_GREEN_CANDLE = True     # Require Close > Open (blocks high-vol red traps)
 MIN_CANDLE_RANGE_POS = 0.70     # Must trade/close in top 30% of daily High-Low range
@@ -42,6 +46,20 @@ STATE_FILE           = "daily_state.json"
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+# Cumulative NSE cash-market intraday volume curve: (minutes since 09:15 IST, expected fraction)
+NSE_VOL_CURVE = [
+    (0,   0.00),   # 09:15 IST
+    (15,  0.11),   # 09:30 IST
+    (30,  0.19),   # 09:45 IST
+    (60,  0.30),   # 10:15 IST
+    (120, 0.45),   # 11:15 IST
+    (180, 0.56),   # 12:15 IST
+    (240, 0.66),   # 13:15 IST
+    (300, 0.78),   # 14:15 IST
+    (345, 0.90),   # 15:00 IST
+    (375, 1.00),   # 15:30 IST
+]
 
 FIELDS = [
     "name", "sector", "close", "volume", "market_cap_basic",
@@ -94,6 +112,53 @@ def is_num(*values):
 
 def now_ist():
     return datetime.datetime.now(IST)
+
+
+def get_nse_cum_vol_fraction(mins_elapsed):
+    """Returns expected cumulative full-day volume fraction at mins_elapsed since 09:15 IST."""
+    if mins_elapsed <= 0:
+        return 0.0
+    if mins_elapsed >= 375:
+        return 1.0
+    for (t0, f0), (t1, f1) in zip(NSE_VOL_CURVE, NSE_VOL_CURVE[1:]):
+        if t0 <= mins_elapsed <= t1:
+            ratio = (mins_elapsed - t0) / (t1 - t0)
+            return f0 + ratio * (f1 - f0)
+    return 1.0
+
+
+def compute_volume_metrics(raw_vol_ratio, mode, dt_ist, last_bar_date, quote_dt_ist):
+    """
+    During intraday market hours (after 9:45 AM IST) on an active trading day,
+    projects full-day volume ratio using the U-shaped NSE volume curve.
+    Returns (effective_vol_ratio, pace_vol_ratio_or_None).
+    """
+    if mode != "intraday" or not USE_INTRADAY_VOL_PACE:
+        return raw_vol_ratio, None
+
+    today_str = dt_ist.strftime("%Y-%m-%d")
+    if last_bar_date != today_str:
+        # Avoid inflating yesterday's full-day volume on holidays or pre-open bars
+        return raw_vol_ratio, None
+
+    now_mins = (dt_ist.hour * 60 + dt_ist.minute) - (9 * 60 + 15)
+    eff_mins = now_mins
+
+    # If Yahoo's quote timestamp is from today's live session, honor its actual lag
+    if quote_dt_ist and quote_dt_ist.strftime("%Y-%m-%d") == today_str:
+        quote_mins = (quote_dt_ist.hour * 60 + quote_dt_ist.minute) - (9 * 60 + 15)
+        if 0 <= quote_mins <= 375:
+            eff_mins = min(now_mins, quote_mins)
+
+    if eff_mins < VOL_PACE_START_MIN or eff_mins >= 375:
+        return raw_vol_ratio, None
+
+    expected_frac = get_nse_cum_vol_fraction(eff_mins)
+    if expected_frac <= 0 or expected_frac >= 1.0:
+        return raw_vol_ratio, None
+
+    pace_ratio = raw_vol_ratio / expected_frac
+    return pace_ratio, pace_ratio
 
 
 def load_daily_state(today_str):
@@ -220,12 +285,27 @@ def fetch_yahoo_history(symbol, range_str="2mo"):
     with urllib.request.urlopen(req, timeout=15) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
-    quote = data["chart"]["result"][0]["indicators"]["quote"][0]
+    res = data["chart"]["result"][0]
+    meta = res.get("meta", {})
+    timestamps = res.get("timestamp", [])
+    quote = res["indicators"]["quote"][0]
+
     opens = quote.get("open", [])
     highs = quote.get("high", [])
     lows = quote.get("low", [])
     closes = quote.get("close", [])
-    volumes = [v for v in quote.get("volume", []) if is_num(v)]
+    raw_vols = quote.get("volume", [])
+
+    vol_pairs = [(t, v) for t, v in zip(timestamps, raw_vols) if is_num(t, v)]
+    volumes = [v for _, v in vol_pairs]
+    last_bar_date = (
+        datetime.datetime.fromtimestamp(vol_pairs[-1][0], IST).strftime("%Y-%m-%d")
+        if vol_pairs
+        else None
+    )
+
+    rmt = meta.get("regularMarketTime")
+    quote_dt_ist = datetime.datetime.fromtimestamp(rmt, IST) if is_num(rmt) else None
 
     valid_candles = [
         (o, h, l, c)
@@ -234,7 +314,7 @@ def fetch_yahoo_history(symbol, range_str="2mo"):
     ]
     latest_candle = valid_candles[-1] if valid_candles else None
     prev_close = valid_candles[-2][3] if len(valid_candles) >= 2 else None
-    return volumes, latest_candle, prev_close
+    return volumes, latest_candle, prev_close, last_bar_date, quote_dt_ist
 
 
 def check_breakout_candle_quality(latest_candle, prev_close=None):
@@ -364,11 +444,18 @@ def format_stock_lines(rows, upgraded_symbols=None):
             else f" (₹{mcap_cr:,} Cr)"
         )
         upgrade_tag = " ⬆️ <b>[UPGRADED to P1]</b>" if r["Symbol"] in upgraded_symbols else ""
+
+        pace_val = r.get("Pace_Vol_vs_20D")
+        if is_num(pace_val):
+            vol_str = f"Vol: <b>{r['Vol_vs_20D']}x</b> (Pace: <b>{pace_val}x</b>)"
+        else:
+            vol_str = f"Vol: <b>{r['Vol_vs_20D']}x</b>"
+
         candle_str = f" | RangePos: {r['Candle_Pos%']}%" if "Candle_Pos%" in r else ""
         lines.append(
             f"\n• <b>{sym}</b>{small_cap_tag}{upgrade_tag}\n"
             f"  Price: ₹{r['Price']} — <i>{sec}</i>\n"
-            f"  Vol: <b>{r['Vol_vs_20D']}x</b>{candle_str} | 52W: {r['52W_Dist%']}% | 50DMA: +{r['50DMA%']}%\n"
+            f"  {vol_str}{candle_str} | 52W: {r['52W_Dist%']}% | 50DMA: +{r['50DMA%']}%\n"
             f"  RSI(D/W): {r['RSI_14D']}/{r['RSI_W']} | ROCE: {r['ROCE%']}% | 3M: +{r['3M_Ret%']}%"
         )
     return "".join(lines)
@@ -387,7 +474,8 @@ def send_dummy_intraday_test(time_str):
             "50DMA%": 6.4,
             "RSI_14D": 63.2,
             "RSI_W": 67.8,
-            "Vol_vs_20D": 2.15,
+            "Vol_vs_20D": 0.81,
+            "Pace_Vol_vs_20D": 2.15,
             "Candle_Pos%": 91,
             "3M_Ret%": 18.4,
         },
@@ -401,7 +489,8 @@ def send_dummy_intraday_test(time_str):
             "50DMA%": 8.1,
             "RSI_14D": 65.0,
             "RSI_W": 70.1,
-            "Vol_vs_20D": 1.74,
+            "Vol_vs_20D": 0.65,
+            "Pace_Vol_vs_20D": 1.74,
             "Candle_Pos%": 84,
             "3M_Ret%": 22.7,
         },
@@ -417,7 +506,8 @@ def send_dummy_intraday_test(time_str):
             "50DMA%": 4.2,
             "RSI_14D": 58.4,
             "RSI_W": 62.5,
-            "Vol_vs_20D": 1.26,
+            "Vol_vs_20D": 0.47,
+            "Pace_Vol_vs_20D": 1.26,
             "Candle_Pos%": 77,
             "3M_Ret%": 15.1,
         },
@@ -427,9 +517,9 @@ def send_dummy_intraday_test(time_str):
         f"🧪 <b>[TEST MODE] NSE Intraday Breakout Alert</b> ({time_str})\n"
         f"<i>Dummy sample data — live deduplication cache was not modified.</i>\n"
         f"Nifty 50 3M Return: <b>10.5%</b>\n\n"
-        f"🚀 <b>PRIORITY 1: Breakout Picks (Vol ≥ {MIN_VOL_MULT}x)</b> [{len(dummy_p1)}]"
+        f"🚀 <b>PRIORITY 1: Breakout Picks (Vol/Pace ≥ {MIN_VOL_MULT}x)</b> [{len(dummy_p1)}]"
         f"{format_stock_lines(dummy_p1, upgraded_symbols={'TESTSMALL1'})}\n\n"
-        f"👀 <b>PRIORITY 2: Coiled Watchlist (Vol {FALLBACK_VOL_MULT}x – {MIN_VOL_MULT - 0.01:.2f}x)</b> [{len(dummy_p2)}]"
+        f"👀 <b>PRIORITY 2: Coiled Watchlist (Vol/Pace {FALLBACK_VOL_MULT}x – {MIN_VOL_MULT - 0.01:.2f}x)</b> [{len(dummy_p2)}]"
         f"{format_stock_lines(dummy_p2)}"
     )
     send_telegram(msg)
@@ -638,7 +728,7 @@ def run_screener():
 
     print(
         f"2/4 {len(shortlist)} stocks passed fast checks. "
-        f"Verifying Nifty RS, 20D volume, candle quality & 3Q profit consistency..."
+        f"Verifying Nifty RS, 20D volume/pace, candle quality & 3Q profit consistency..."
     )
     nifty_3m = fetch_nifty_3m()
 
@@ -650,31 +740,42 @@ def run_screener():
             continue
         try:
             # Check 20-day volume and daily OHLC candle (single Yahoo call)
-            vols, latest_candle, prev_close = fetch_yahoo_history(f"{sym}.NS", range_str="2mo")
+            vols, latest_candle, prev_close, last_bar_date, quote_dt_ist = fetch_yahoo_history(
+                f"{sym}.NS", range_str="2mo"
+            )
             if len(vols) < 22:
                 print(f"  [Skipped] {sym}: fewer than 22 volume sessions")
                 continue
 
             today_vol = vols[-1]
             avg_20d_vol = sum(vols[-21:-1]) / 20
-            vol_ratio = today_vol / avg_20d_vol if avg_20d_vol > 0 else 0
+            raw_vol_ratio = today_vol / avg_20d_vol if avg_20d_vol > 0 else 0
 
-            # In intraday mode, skip low-volume (<1.0x) stocks before extra checks
-            if mode == "intraday" and vol_ratio < FALLBACK_VOL_MULT:
-                print(f"  [Below Vol] {sym}: Vol={vol_ratio:.2f}x < {FALLBACK_VOL_MULT}x")
+            eff_vol_ratio, pace_vol_ratio = compute_volume_metrics(
+                raw_vol_ratio, mode, dt, last_bar_date, quote_dt_ist
+            )
+            vol_log = (
+                f"Vol={raw_vol_ratio:.2f}x (Pace={pace_vol_ratio:.2f}x)"
+                if pace_vol_ratio is not None
+                else f"Vol={raw_vol_ratio:.2f}x"
+            )
+
+            # In intraday mode, skip stocks below 1.0x effective volume before extra checks
+            if mode == "intraday" and eff_vol_ratio < FALLBACK_VOL_MULT:
+                print(f"  [Below Vol] {sym}: {vol_log} < {FALLBACK_VOL_MULT}x")
                 continue
 
             # Breakout candle quality filter for P1 & P2 (green candle + top 30% of High-Low range)
             candle_ok, candle_pos_pct, candle_reason = check_breakout_candle_quality(
                 latest_candle, prev_close
             )
-            if vol_ratio >= FALLBACK_VOL_MULT and not candle_ok:
-                print(f"  [Failed Candle] {sym} (Vol={vol_ratio:.2f}x): {candle_reason}")
+            if eff_vol_ratio >= FALLBACK_VOL_MULT and not candle_ok:
+                print(f"  [Failed Candle] {sym} ({vol_log}): {candle_reason}")
                 continue
 
             # Strict 3-quarter profit consistency + zero-loss + outlier exclusion check
             if not check_quarterly_profit_consistency(sym):
-                print(f"  [Failed 3Q Profit] {sym} (Vol={vol_ratio:.2f}x)")
+                print(f"  [Failed 3Q Profit] {sym} ({vol_log})")
                 continue
 
             mcap_cr = int(round(r["market_cap_basic"] / 1e7, 0))
@@ -693,28 +794,30 @@ def run_screener():
                 "50DMA%": round(r["_dist_50dma"], 2),
                 "RSI_14D": round(r["RSI"], 1),
                 "RSI_W": round(r["RSI|1W"], 1),
-                "Vol_vs_20D": round(vol_ratio, 2),
+                "Vol_vs_20D": round(raw_vol_ratio, 2),
+                "Pace_Vol_vs_20D": round(pace_vol_ratio, 2) if pace_vol_ratio is not None else "",
                 "Candle_Pos%": candle_pos_pct,
                 "3M_Ret%": round(r["Perf.3M"], 1),
                 "Nifty_3M%": round(nifty_3m, 1),
             }
 
-            if vol_ratio >= MIN_VOL_MULT:
+            if eff_vol_ratio >= MIN_VOL_MULT:
                 entry["Priority"] = f"P1 ({MIN_VOL_MULT}x+)"
                 p1_rows.append(entry)
-            elif vol_ratio >= FALLBACK_VOL_MULT:
+            elif eff_vol_ratio >= FALLBACK_VOL_MULT:
                 entry["Priority"] = f"P2 ({FALLBACK_VOL_MULT}x-{MIN_VOL_MULT}x)"
                 p2_rows.append(entry)
-            elif vol_ratio >= WATCHLIST_VOL_MULT:
+            elif eff_vol_ratio >= WATCHLIST_VOL_MULT:
                 entry["Priority"] = f"P3 ({WATCHLIST_VOL_MULT}x+)"
                 p3_rows.append(entry)
         except Exception as e:
             print(f"  [Skip] {sym}: {e}")
             continue
 
-    p1_rows.sort(key=lambda x: x["Vol_vs_20D"], reverse=True)
-    p2_rows.sort(key=lambda x: x["Vol_vs_20D"], reverse=True)
-    p3_rows.sort(key=lambda x: x["Vol_vs_20D"], reverse=True)
+    sort_vol = lambda x: x["Pace_Vol_vs_20D"] if is_num(x["Pace_Vol_vs_20D"]) else x["Vol_vs_20D"]
+    p1_rows.sort(key=sort_vol, reverse=True)
+    p2_rows.sort(key=sort_vol, reverse=True)
+    p3_rows.sort(key=sort_vol, reverse=True)
 
     print(
         f"3/4 Nifty 50 3M: {nifty_3m:.1f}% | "
@@ -757,12 +860,12 @@ def run_screener():
         ]
         if new_p1:
             msg_parts.append(
-                f"\n🚀 <b>PRIORITY 1: Breakout Picks (Vol ≥ {MIN_VOL_MULT}x)</b> [{len(new_p1)}]"
+                f"\n🚀 <b>PRIORITY 1: Breakout Picks (Vol/Pace ≥ {MIN_VOL_MULT}x)</b> [{len(new_p1)}]"
                 f"{format_stock_lines(new_p1, upgraded)}"
             )
         if new_p2:
             msg_parts.append(
-                f"\n👀 <b>PRIORITY 2: Coiled Watchlist (Vol {FALLBACK_VOL_MULT}x – {MIN_VOL_MULT - 0.01:.2f}x)</b> [{len(new_p2)}]"
+                f"\n👀 <b>PRIORITY 2: Coiled Watchlist (Vol/Pace {FALLBACK_VOL_MULT}x – {MIN_VOL_MULT - 0.01:.2f}x)</b> [{len(new_p2)}]"
                 f"{format_stock_lines(new_p2)}"
             )
 
