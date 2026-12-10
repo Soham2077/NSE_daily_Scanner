@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Run mode (intraday or final)'
+        description: 'Run mode (intraday, final, or test_intraday)'
         required: false
         default: 'auto'
         type: choice
@@ -12,6 +12,7 @@ on:
           - auto
           - intraday
           - final
+          - test_intraday
       bypass_hours:
         description: 'Allow testing intraday mode outside 9:15 AM - 3:30 PM IST'
         required: false
