@@ -10,38 +10,42 @@ import urllib.parse
 import urllib.request
 
 # ================= CONFIG (Tweak thresholds here) =================
-MIN_MCAP_CR          = 5_000    # ₹5,000 Cr+ (Small, Mid & Large Cap)
-SMALL_CAP_MAX_CR     = 10_000   # Stocks from ₹5,000 Cr to ₹10,000 Cr tagged as Small Cap
-MIN_ROCE             = 15.0     # %
-MIN_ROE              = 15.0     # %
-MIN_CFO_EBITDA       = 70.0     # %
-MAX_DEBT_EQ          = 0.5      # Ratio (0.5 = 50%)
-DIST_52W_MIN         = -5.0     # % from 52-week high
-DIST_52W_MAX         = 5.0      # % from 52-week high
-DIST_50DMA_MIN       = 0.0      # % above 50-DMA
-DIST_50DMA_MAX       = 10.0     # % above 50-DMA
-RSI_DAILY_MIN        = 50.0
-RSI_DAILY_MAX        = 68.0
-RSI_WEEKLY_MAX       = 75.0
-MIN_VOL_MULT         = 1.5      # Priority 1: Breakout volume target (1.5x+)
-FALLBACK_VOL_MULT    = 1.0      # Priority 2: Coiled volume watchlist (1.0x to 1.49x)
-WATCHLIST_VOL_MULT   = 0.0      # Priority 3: Low-volume fallback at 3:35 PM only
+MIN_MCAP_CR           = 5_000    # ₹5,000 Cr+ (Small, Mid & Large Cap)
+SMALL_CAP_MAX_CR      = 10_000   # Stocks from ₹5,000 Cr to ₹10,000 Cr tagged as Small Cap
+MIN_ROCE              = 15.0     # %
+MIN_ROE               = 15.0     # %
+MIN_CFO_EBITDA        = 70.0     # %
+MAX_DEBT_EQ           = 0.5      # Ratio (0.5 = 50%)
+DIST_52W_MIN          = -5.0     # % from 52-week high
+DIST_52W_MAX          = 5.0      # % from 52-week high
+DIST_50DMA_MIN        = 0.0      # % above 50-DMA
+DIST_50DMA_MAX        = 10.0     # % above 50-DMA
+RSI_DAILY_MIN         = 50.0
+RSI_DAILY_MAX         = 68.0
+RSI_WEEKLY_MAX        = 75.0
+MIN_VOL_MULT          = 1.5      # Priority 1: Breakout volume target (1.5x+)
+FALLBACK_VOL_MULT     = 1.0      # Priority 2: Coiled volume watchlist (1.0x to 1.49x)
+WATCHLIST_VOL_MULT    = 0.0      # Priority 3: Low-volume fallback at 3:35 PM only
+
+# Market regime & India VIX thresholds
+VIX_CAUTION_LEVEL     = 18.0     # VIX >= 18 triggers CAUTION
+VIX_DEFENSIVE_LEVEL   = 22.0     # VIX > 22 triggers DEFENSIVE
 
 # Intraday volume pace projection (applies only during intraday market hours)
-USE_INTRADAY_VOL_PACE = True    # Project full-day volume using NSE U-shaped curve
-VOL_PACE_START_MIN    = 30      # Start projecting 30 mins after open (9:45 AM IST)
+USE_INTRADAY_VOL_PACE = True     # Project full-day volume using NSE U-shaped curve
+VOL_PACE_START_MIN    = 30       # Start projecting 30 mins after open (9:45 AM IST)
 
 # Breakout candle quality rules (applies to P1 & P2 volume alerts)
-REQUIRE_GREEN_CANDLE = True     # Require Close > Open (blocks high-vol red traps)
-MIN_CANDLE_RANGE_POS = 0.70     # Must trade/close in top 30% of daily High-Low range
+REQUIRE_GREEN_CANDLE  = True     # Require Close > Open (blocks high-vol red traps)
+MIN_CANDLE_RANGE_POS  = 0.70     # Must trade/close in top 30% of daily High-Low range
 
 # Quarterly profit consistency rules
-Q_MAX_DROP_PCT       = 20.0     # Max allowed drop below adjusted annual quarterly avg (-20%)
-Q_OUTLIER_ABOVE_PCT  = 40.0     # Exclude quarters > +40% above raw annual quarterly avg
+Q_MAX_DROP_PCT        = 20.0     # Max allowed drop below adjusted annual quarterly avg (-20%)
+Q_OUTLIER_ABOVE_PCT   = 40.0     # Exclude quarters > +40% above raw annual quarterly avg
 
 # Mainboard IPO GMP rule (3:35 PM final run only)
-MIN_IPO_GMP_PCT      = 15.0     # Only alert Mainboard IPOs strictly above 15% GMP
-STATE_FILE           = "daily_state.json"
+MIN_IPO_GMP_PCT       = 15.0     # Only alert Mainboard IPOs strictly above 15% GMP
+STATE_FILE            = "daily_state.json"
 # ==================================================================
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
@@ -112,6 +116,16 @@ def is_num(*values):
 
 def now_ist():
     return datetime.datetime.now(IST)
+
+
+def calc_ema(values, period):
+    if len(values) < period:
+        return None
+    k = 2.0 / (period + 1)
+    ema = sum(values[:period]) / period
+    for v in values[period:]:
+        ema = (v * k) + (ema * (1.0 - k))
+    return ema
 
 
 def get_nse_cum_vol_fraction(mins_elapsed):
@@ -243,13 +257,21 @@ def fetch_tv_universe():
     return rows
 
 
-def fetch_nifty_3m():
-    url = "https://scanner.tradingview.com/india/scan"
-    payload = {
-        "symbols": {"tickers": ["NSE:NIFTY"]},
-        "columns": ["Perf.3M"],
-    }
+def fetch_market_regime():
+    """
+    Fetches Nifty 50 (3M return, close, 20-EMA, 50-DMA) and India VIX in one
+    TradingView call, with Yahoo Finance (^NSEI / ^INDIAVIX) fallback.
+    Classifies the market into RISK-ON, CAUTION, or DEFENSIVE.
+    """
+    nifty_close = nifty_ema20 = nifty_sma50 = nifty_3m = vix = None
+
+    # Primary: single TradingView request for both Nifty 50 and India VIX
     try:
+        url = "https://scanner.tradingview.com/india/scan"
+        payload = {
+            "symbols": {"tickers": ["NSE:NIFTY", "NSE:INDIAVIX"]},
+            "columns": ["close", "EMA20", "SMA50", "Perf.3M"],
+        }
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
@@ -258,24 +280,106 @@ def fetch_nifty_3m():
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
-        val = raw["data"][0]["d"][0]
-        if is_num(val):
-            return float(val)
-    except Exception:
-        pass
 
-    encoded = urllib.parse.quote("^NSEI")
-    yh_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range=4mo&interval=1d"
-    req = urllib.request.Request(yh_url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    res = data["chart"]["result"][0]
-    ts = res["timestamp"]
-    closes = res["indicators"]["quote"][0]["close"]
-    pairs = [(t, c) for t, c in zip(ts, closes) if c is not None]
-    target_ts = pairs[-1][0] - (90 * 86400)
-    past_close = min(pairs, key=lambda p: abs(p[0] - target_ts))[1]
-    return ((pairs[-1][1] / past_close) - 1) * 100
+        for item in raw.get("data", []):
+            sym = item.get("s", "")
+            vals = item.get("d", [])
+            if sym == "NSE:NIFTY" and len(vals) >= 4:
+                nifty_close = float(vals[0]) if is_num(vals[0]) else None
+                nifty_ema20 = float(vals[1]) if is_num(vals[1]) else None
+                nifty_sma50 = float(vals[2]) if is_num(vals[2]) else None
+                nifty_3m = float(vals[3]) if is_num(vals[3]) else None
+            elif sym == "NSE:INDIAVIX" and len(vals) >= 1:
+                vix = float(vals[0]) if is_num(vals[0]) else None
+    except Exception as e:
+        print(f"TradingView market regime fetch skipped: {e}")
+
+    # Fallback 1: Yahoo Finance ^NSEI if any Nifty metric is missing
+    if not is_num(nifty_3m, nifty_close, nifty_ema20, nifty_sma50):
+        try:
+            encoded = urllib.parse.quote("^NSEI")
+            yh_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range=4mo&interval=1d"
+            req = urllib.request.Request(yh_url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            res = data["chart"]["result"][0]
+            ts = res["timestamp"]
+            closes_raw = res["indicators"]["quote"][0]["close"]
+            pairs = [(t, c) for t, c in zip(ts, closes_raw) if is_num(t, c)]
+            closes = [c for _, c in pairs]
+
+            if closes:
+                if nifty_close is None:
+                    nifty_close = float(closes[-1])
+                if nifty_ema20 is None:
+                    nifty_ema20 = calc_ema(closes, 20)
+                if nifty_sma50 is None and len(closes) >= 50:
+                    nifty_sma50 = sum(closes[-50:]) / 50.0
+                if nifty_3m is None:
+                    target_ts = pairs[-1][0] - (90 * 86400)
+                    past_close = min(pairs, key=lambda p: abs(p[0] - target_ts))[1]
+                    nifty_3m = ((pairs[-1][1] / past_close) - 1) * 100.0
+        except Exception as e:
+            print(f"Yahoo ^NSEI fallback failed: {e}")
+
+    if nifty_3m is None:
+        raise RuntimeError("Unable to fetch Nifty 50 3M return from TradingView or Yahoo Finance.")
+
+    # Fallback 2: Yahoo Finance ^INDIAVIX if VIX is missing
+    if vix is None:
+        try:
+            encoded = urllib.parse.quote("^INDIAVIX")
+            vix_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range=5d&interval=1d"
+            req = urllib.request.Request(vix_url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            res = data["chart"]["result"][0]
+            vix_closes = [c for c in res["indicators"]["quote"][0].get("close", []) if is_num(c)]
+            if vix_closes:
+                vix = float(vix_closes[-1])
+            elif is_num(res.get("meta", {}).get("regularMarketPrice")):
+                vix = float(res["meta"]["regularMarketPrice"])
+        except Exception as e:
+            print(f"Yahoo ^INDIAVIX fallback skipped: {e}")
+
+    above_20 = (nifty_close > nifty_ema20) if is_num(nifty_close, nifty_ema20) else None
+    above_50 = (nifty_close > nifty_sma50) if is_num(nifty_close, nifty_sma50) else None
+
+    if above_20 is True and above_50 is True:
+        trend_text = "Nifty > 20EMA & 50DMA"
+    elif above_20 is False and above_50 is True:
+        trend_text = "Nifty < 20EMA (above 50DMA)"
+    elif above_20 is True and above_50 is False:
+        trend_text = "Nifty > 20EMA (below 50DMA)"
+    elif above_20 is False and above_50 is False:
+        trend_text = "Nifty < 20EMA & 50DMA"
+    else:
+        trend_text = "Nifty trend N/A"
+
+    vix_text = f"VIX: {vix:.1f}" if is_num(vix) else "VIX: N/A"
+
+    if (above_50 is False) or (is_num(vix) and vix > VIX_DEFENSIVE_LEVEL):
+        regime_label = "🔴 DEFENSIVE"
+    elif (above_20 is False) or (is_num(vix) and vix >= VIX_CAUTION_LEVEL):
+        regime_label = "🟡 CAUTION"
+    elif above_20 is True and above_50 is True:
+        regime_label = "🟢 RISK-ON"
+    else:
+        regime_label = "⚪ NEUTRAL"
+
+    regime_html = (
+        f"Regime: <b>{html.escape(regime_label)}</b> | "
+        f"{html.escape(trend_text)} | {html.escape(vix_text)}"
+    )
+    regime_plain = f"{regime_label} | {trend_text} | {vix_text}"
+
+    return {
+        "nifty_3m": nifty_3m,
+        "vix": vix,
+        "label": regime_label,
+        "html_line": regime_html,
+        "plain": regime_plain,
+    }
 
 
 def fetch_yahoo_history(symbol, range_str="2mo"):
@@ -516,7 +620,8 @@ def send_dummy_intraday_test(time_str):
     msg = (
         f"🧪 <b>[TEST MODE] NSE Intraday Breakout Alert</b> ({time_str})\n"
         f"<i>Dummy sample data — live deduplication cache was not modified.</i>\n"
-        f"Nifty 50 3M Return: <b>10.5%</b>\n\n"
+        f"Nifty 50 3M Return: <b>10.5%</b>\n"
+        f"Regime: <b>🟢 RISK-ON</b> | Nifty &gt; 20EMA &amp; 50DMA | VIX: 13.8\n\n"
         f"🚀 <b>PRIORITY 1: Breakout Picks (Vol/Pace ≥ {MIN_VOL_MULT}x)</b> [{len(dummy_p1)}]"
         f"{format_stock_lines(dummy_p1, upgraded_symbols={'TESTSMALL1'})}\n\n"
         f"👀 <b>PRIORITY 2: Coiled Watchlist (Vol/Pace {FALLBACK_VOL_MULT}x – {MIN_VOL_MULT - 0.01:.2f}x)</b> [{len(dummy_p2)}]"
@@ -728,9 +833,11 @@ def run_screener():
 
     print(
         f"2/4 {len(shortlist)} stocks passed fast checks. "
-        f"Verifying Nifty RS, 20D volume/pace, candle quality & 3Q profit consistency..."
+        f"Verifying market regime, Nifty RS, 20D volume/pace, candle quality & 3Q profit consistency..."
     )
-    nifty_3m = fetch_nifty_3m()
+    regime = fetch_market_regime()
+    nifty_3m = regime["nifty_3m"]
+    regime_html = regime["html_line"]
 
     p1_rows, p2_rows, p3_rows = [], [], []
     for r in shortlist:
@@ -820,7 +927,7 @@ def run_screener():
     p3_rows.sort(key=sort_vol, reverse=True)
 
     print(
-        f"3/4 Nifty 50 3M: {nifty_3m:.1f}% | "
+        f"3/4 Nifty 50 3M: {nifty_3m:.1f}% | {regime['plain']} | "
         f"P1: {len(p1_rows)}, P2: {len(p2_rows)}, P3: {len(p3_rows)}"
     )
 
@@ -857,6 +964,7 @@ def run_screener():
         msg_parts = [
             f"⚡ <b>NSE Intraday Breakout Alert</b> ({time_str})",
             f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>",
+            regime_html,
         ]
         if new_p1:
             msg_parts.append(
@@ -878,7 +986,8 @@ def run_screener():
     if p1_rows or p2_rows:
         verdict_msg = (
             f"🏁 <b>NSE Final Day Verdict</b> ({today_str} • {time_str})\n"
-            f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n\n"
+            f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n"
+            f"{regime_html}\n\n"
             f"🚀 <b>PRIORITY 1: Breakout Picks (Vol ≥ {MIN_VOL_MULT}x)</b> [{len(p1_rows)}]"
             f"{format_stock_lines(p1_rows)}\n\n"
             f"👀 <b>PRIORITY 2: Coiled Watchlist (Vol {FALLBACK_VOL_MULT}x – {MIN_VOL_MULT - 0.01:.2f}x)</b> [{len(p2_rows)}]"
@@ -888,7 +997,8 @@ def run_screener():
     elif p3_rows:
         verdict_msg = (
             f"🏁 <b>NSE Final Day Verdict</b> ({today_str} • {time_str})\n"
-            f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n\n"
+            f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n"
+            f"{regime_html}\n\n"
             f"⚠️ <b>Market Advisory:</b> No high-conviction entry points with institutional volume "
             f"confirmation (≥ {FALLBACK_VOL_MULT}x) materialized today. Capital preservation is advised; "
             f"wait for volume expansion before committing capital.\n\n"
@@ -900,7 +1010,8 @@ def run_screener():
     else:
         verdict_msg = (
             f"🏁 <b>NSE Final Day Verdict</b> ({today_str} • {time_str})\n"
-            f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n\n"
+            f"Nifty 50 3M Return: <b>{nifty_3m:.1f}%</b>\n"
+            f"{regime_html}\n\n"
             f"⚠️ <b>Market Advisory:</b> No high-conviction entry points are available today. "
             f"Zero stocks met the baseline fundamental, quarterly profit consistency, trend, and RS criteria."
         )
