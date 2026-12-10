@@ -234,16 +234,26 @@ def check_quarterly_profit_consistency(symbol):
     now_ts = int(time.time())
     start_ts = now_ts - int(2.2 * 365 * 86400)
     encoded = urllib.parse.quote(f"{symbol}.NS")
-    url = (
-        f"https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/timeseries/"
-        f"{encoded}?type=quarterlyNetIncome,quarterlyNetIncomeCommonStockholders"
+    params = (
+        f"symbol={encoded}"
+        f"&type=quarterlyNetIncome,quarterlyNetIncomeCommonStockholders"
         f"&period1={start_ts}&period2={now_ts}"
     )
-    try:
-        req = urllib.request.Request(url, headers=HEADERS)
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except Exception:
+
+    data = None
+    last_err = None
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        url = f"https://{host}/ws/fundamentals-timeseries/v1/finance/timeseries/{encoded}?{params}"
+        try:
+            req = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except Exception as e:
+            last_err = e
+
+    if data is None:
+        print(f"  [3Q fetch error] {symbol}: {last_err}")
         return False
 
     results = data.get("timeseries", {}).get("result", [])
@@ -264,6 +274,7 @@ def check_quarterly_profit_consistency(symbol):
 
     quarters = series_map.get("quarterlyNetIncome") or series_map.get("quarterlyNetIncomeCommonStockholders")
     if not quarters or len(quarters) < 3:
+        print(f"  [3Q skipped] {symbol}: fewer than 3 quarters found")
         return False
 
     # Inspect trailing 4 quarters (1 full year) if available, otherwise last 3
@@ -563,7 +574,8 @@ def run_screener():
             elif vol_ratio >= WATCHLIST_VOL_MULT:
                 entry["Priority"] = f"P3 ({WATCHLIST_VOL_MULT}x+)"
                 p3_rows.append(entry)
-        except Exception:
+        except Exception as e:
+            print(f"  [Skip] {sym}: {e}")
             continue
 
     p1_rows.sort(key=lambda x: x["Vol_vs_20D"], reverse=True)
