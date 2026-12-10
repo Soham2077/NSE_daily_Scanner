@@ -1,10 +1,22 @@
 name: Daily NSE Breakout Screener
 
 on:
-  schedule:
-    # 10:05 UTC = 3:35 PM IST (Monday to Friday, right after NSE market close)
-    - cron: '5 10 * * 1-5'
-  workflow_dispatch: # Allows manual 1-click testing anytime
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Run mode (intraday or final)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - intraday
+          - final
+      bypass_hours:
+        description: 'Allow testing intraday mode outside 9:15 AM - 3:30 PM IST'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   screen:
@@ -18,8 +30,18 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Restore & Save Intraday Alert State
+        uses: actions/cache@v4
+        with:
+          path: daily_state.json
+          key: screener-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            screener-state-
+
       - name: Run NSE Screener & Notify Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_MODE: ${{ inputs.mode || 'auto' }}
+          BYPASS_HOURS: ${{ inputs.bypass_hours || 'false' }}
         run: python nse_screener.py
