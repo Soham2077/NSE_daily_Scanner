@@ -32,15 +32,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
       - name: Restore & Save Intraday Alert State
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: daily_state.json
           key: screener-state-${{ github.run_id }}-${{ github.run_attempt }}
