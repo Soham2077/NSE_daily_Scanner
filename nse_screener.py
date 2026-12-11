@@ -60,7 +60,7 @@ SWING_REVIEW_DAYS     = 90       # 3-month holding review alert
 # Mainboard IPO GMP rule (3:35 PM final run only)
 MIN_IPO_GMP_PCT       = 15.0     # Only alert Mainboard IPOs strictly above 15% GMP
 STATE_FILE            = "daily_state.json"
-PORTFOLIO_FILE        = "portfolio.json"
+PORTFOLIO_FILE        = os.environ.get("PORTFOLIO_FILE", "portfolio.json").strip() or "portfolio.json"
 # ==================================================================
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
@@ -289,7 +289,7 @@ def send_telegram(html_message, chat_id=None):
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     target_id = str(chat_id or os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
     if not token or not target_id:
-        print(f"Telegram credentials not set; printing locally for {target_id}:\n", html_message)
+        print("Telegram credentials not set; skipping message delivery.")
         return True
 
     api_url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -316,15 +316,15 @@ def send_telegram(html_message, chat_id=None):
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 if resp.status != 200:
-                    print(f"Telegram API warning for {target_id}: HTTP {resp.status}")
+                    print(f"Telegram API warning: HTTP {resp.status}")
         except urllib.error.HTTPError as e:
-            print(f"Telegram send error for {target_id}: HTTP {e.code} {e.reason}")
+            print(f"Telegram send error: HTTP {e.code} {e.reason}")
             return False
         except Exception as e:
-            print(f"Telegram send error for {target_id}: {e}")
+            print(f"Telegram send error: {type(e).__name__}")
             return False
         time.sleep(0.25)
-    print(f"Sent notification to Telegram ({target_id})!")
+    print("Sent notification to Telegram!")
     return True
 
 
@@ -414,7 +414,7 @@ def fetch_live_prices_batch(symbols):
                 if closes:
                     prices[sym] = float(closes[-1])
         except Exception as e:
-            print(f"  [Live price fallback failed] {sym}: {e}")
+            print(f"  [Live price fallback failed] {type(e).__name__}")
 
     return prices
 
@@ -483,7 +483,7 @@ def fetch_holding_stats_batch(symbols):
                     "sma50": prev.get("sma50") if is_num(prev.get("sma50")) else sma50,
                 }
         except Exception as e:
-            print(f"  [Holding stats fallback failed] {sym}: {e}")
+            print(f"  [Holding stats fallback failed] {type(e).__name__}")
 
     return stats
 
@@ -1927,3 +1927,4 @@ if __name__ == "__main__":
     except Exception as e:
         send_telegram(f"❌ <b>NSE Screener Error:</b>\n<code>{html.escape(str(e))}</code>")
         raise
+        
