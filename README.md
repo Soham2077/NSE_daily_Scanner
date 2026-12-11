@@ -1,47 +1,49 @@
-Hola amigos gais... welcome to **`NSE_daily_Scanner`** — the Python script that stays locked in on Dalal Street so you don't have to stare at TradingView charts all day instead of touching grass. 📈✨
+Hola amigos gais... welcome to **`NSE_daily_Scanner`**, the Python script that stays locked in on Dalal Street so you can touch grass instead of getting emotionally abused by 5-minute red candles. 📈😭
 
-> *Zero external pip installs. Pure Python standard library (`1,900+` lines of raw `urllib` and determination). Runs on GitHub Actions, slides into your Telegram DMs, and refuses to let you hold delulu stocks.*
-
----
-
-### What's the vibe here? (What it actually does)
-
-Basically, **`nse_screener.py`** wakes up, checks if NSE is open (9:15 AM – 3:30 PM IST, unless you flip `bypass_hours` for midnight backtesting behavior), and puts the entire ₹5,000 Cr+ Indian stock market through a ruthless vibe check:
-
-- **No Broke-Boy Fundamentals Allowed:** Demands `ROCE ≥ 15%`, `ROE ≥ 15%`, `CFO/EBITDA ≥ 70%`, `Debt/Equity ≤ 0.5`, and checks quarterly earnings so no sneaky one-quarter pump-and-dump sneaks into your watchlist.
-- **Aura & Momentum Check:** Only talks to stocks chilling near their 52-week high (`-5%` to `+5%`), riding above their 50-DMA, beating their sector's 3-month relative strength, and flexing an RSI in the sweet spot (not already cooked/overbought).
-- **Volume & Candle Police:** If the stock isn't printing a green candle closing in the top 30% of its daily range with real breakout volume (`1.5x+`), it gets demoted to the "coiled watchlist" or straight-up ghosted.
-- **India VIX Mood Ring:** Checks if India VIX is chill or full-panic mode (`> 18` caution, `> 22` defensive), plus warns you if earnings are within 7 days so you don't get gap-down jumpscared.
-- **IPO GMP Sniffer:** Peeks at grey-market premiums and pings you when a mainboard IPO has `> 15%` GMP energy.
-- **Daily Wisdom Drop:** Ends the 3:35 PM final verdict by quoting Buffett, Munger, or Graham like a wise finance unc.
+> *Zero external pip installs. Pure Python stdlib (`1,900+` lines of raw `urllib`, caffeine, and zero `requirements.txt` aura). Runs on GitHub Actions, slides into your Telegram DMs like a toxic ex, and refuses to let you buy mid stocks.* 💀
 
 ---
 
-### Your Telegram Portfolio Babysitter
+### 🔍 The Daily Stock Vibe Check (No Delulu Allowed)
 
-Because discipline is hard when you're down bad, the bot tracks your swing trades in `portfolio.json` and auto-manages your risk:
+Every market day (9:15 AM – 3:30 PM IST, unless you flip `bypass_hours` for 2 AM *"let me backtest one more thing"* crashout behavior), **`nse_screener.py`** puts the entire ₹5,000 Cr+ NSE universe through a ruthless side-eye:
 
-- `/bought RELIANCE 1278.80` — Logs your entry and auto-sets an initial stop-loss off the 20-EMA (clamped `-5%` to `-8%`).
-- `/sl RELIANCE 1240` — Manually tweak your stop-loss when you think you know better.
-- `/holdings` — Live P&L reality check + days held.
-- `/sold RELIANCE 1350` — Secure the bag and close the trade.
-- `/start` / `/stop` / `/help` — Opt in, mute the noise, or read the manual.
-
-**Built-in anti-bagholder tech:**
-- Hits **+10% profit?** Moves SL to breakeven automatically (free trade era).
-- Hits **+15% profit?** Trails your gains (`-8%` from peak or `< 20-EMA`) so green trades don't turn into trauma.
-- **5%+ below SL intraday?** Spams an emergency alert every 15 minutes until you lock in.
-- **Held 90+ days?** Gently asks why you're still married to a 2–3 month swing trade.
+- **Broke-Boy Detector (Fundamentals):** If a company doesn't have `ROCE ≥ 15%`, `ROE ≥ 15%`, `CFO/EBITDA ≥ 70%`, and `Debt/Equity ≤ 0.5`, it gets left on read immediately. 💅
+- **No One-Hit Wonders:** Checks quarterly profits so some random operator pump-and-dump with one lucky quarter doesn't catfish your portfolio. 🚩
+- **Pure Aura & Momentum:** Only speaks to stocks flexing near their 52-week high (`-5%` to `+5%`), chilling above their 50-DMA, and mogging their sector's 3-month relative strength. 🤫🧏‍♂️
+- **RSI Gatekeeping:** Must be in the sweet spot—if it's already overbought and cooked (`RSI > 68` daily or `> 75` weekly), this bot says *"bro you're late"* and moves on. 📉
+- **Volume & Candle Police:** Needs `1.5x+` breakout volume and a fat green candle closing in the top 30% of the day's range—anything weaker gets exiled to the coiled watchlist or straight-up ghosted. 👻
+- **India VIX Mood Ring:** Checks if VIX is peaceful or full mental-breakdown mode (`> 18` caution, `> 22` defensive), and snitches if earnings are within 7 days so you don't wake up to a `-12%` gap-down jumpscare. ⚡
+- **IPO GMP Sniffer:** Peeks at grey-market premiums and pings you when a mainboard IPO has `> 15%` listing-gain rizz. 💸
+- **3:35 PM Unc Wisdom:** Drops the Final Day Verdict, exports `nse_screener_picks.csv`, and ends with a Buffett/Munger/Graham quote like a rich finance unc lecturing you at a wedding. 🧓✨
 
 ---
 
-### How it runs
+### 🤖 Your Telegram Portfolio Babysitter
 
-Triggered via `.github/workflows/daily_screener.yml` (`workflow_dispatch`) with modes:
+Because *"I'll exit with discipline"* is the biggest cap in human history, the bot tracks your trades in `portfolio.json` and stops you from becoming a permanent bagholder:
+
+- `/bought RELIANCE 1278.80` — Tells the bot you cooked; it auto-calculates your 20-EMA stop-loss (`-5%` to `-8%`) before you can say *"long-term investor."* 🤡
+- `/sl RELIANCE 1240` — Manually move your stop-loss when you think you have main-character market intuition. 🧠
+- `/holdings` — Live P&L reality check + days held (spoiler: green = *"we're so back"*, red = *"it's so over"*). 📊
+- `/sold RELIANCE 1350` — Actually secured the bag instead of screenshotting unrealized gains. Ate and left no crumbs. 💰
+- `/start` / `/stop` / `/help` — Subscribe to the chaos, mute the bot when you're in denial, or read the manual. 🙈
+
+**Anti-Bagholder Tech (Built for Emotional Damage Prevention):**
+- **+10% Profit?** Auto-moves your SL to breakeven—congrats, you're officially in your risk-free era. 🛡️
+- **+15% Profit?** Trails your gains (`-8%` from peak or `< 20-EMA`) so a generational win doesn't turn into a tragedy. 📉🚫
+- **5%+ Below SL Intraday?** Spams emergency alerts every 15 minutes until you stop coping and hit sell. 🚨
+- **Held 90+ Days?** Gently asks why you're still married to a 2–3 month swing trade—let it go, bro. 💔
+
+---
+
+### ⚙️ How This Thing Runs
+
+Triggered via `.github/workflows/daily_screener.yml` (`workflow_dispatch`) with modes:  
 `auto` · `intraday` · `final` · `test_intraday` · `sync_commands`
 
-*(Powered by GitHub Actions on Node 24—no deprecated runtime drama here—and pure Python `3.12`.)*
+*(Running on Python `3.12` and Node `24` GitHub Actions—zero deprecated runtime L's taken around here.)* 🏆
 
 ---
 
-*Not financial advice, obviously. If a stock tanks, blame Nifty, not the repo.* ✌️
+*Disclaimer: Literally just a Python script, not SEBI-registered financial advice. If Nifty tanks, that's a Nifty skill issue—don't blame Soham bhai.* ✌️🗿
