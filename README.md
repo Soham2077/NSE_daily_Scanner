@@ -40,7 +40,7 @@ Because *"I'll exit with discipline"* is the biggest cap in human history, the b
 ### ⚙️ How This Thing Runs
 
 Triggered via `.github/workflows/daily_screener.yml` (`workflow_dispatch`) with modes:  
-`auto` · `intraday` · `final` · `test_intraday` · `sync_commands`
+`auto` · `intraday` · `final` · `test_intraday` · `sync_commands` 
 
 *(Running on Python `3.12` and Node `24` GitHub Actions—zero deprecated runtime L's taken around here.)* 🏆
 
