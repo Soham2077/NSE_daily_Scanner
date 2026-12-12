@@ -34,7 +34,7 @@ Because *"I'll exit with discipline"* is the biggest cap in human history, the b
 - **+10% Profit?** Auto-moves your SL to breakeven—congrats, you're officially in your risk-free era. 🛡️
 - **+15% Profit?** Trails your gains (`-8%` from peak or `< 20-EMA`) so a generational win doesn't turn into a tragedy. 📉🚫
 - **5%+ Below SL Intraday?** Spams emergency alerts every 15 minutes until you stop coping and hit sell. 🚨
-- **Held 90+ Days?** Gently asks why you're still married to a 2–3 month swing trade—let it go, bro. 💔
+- **Held 90+ Days?** Lets winners keep riding past 3 months—only tells you to sell if a profit-scaled pullback hits. 📉💔
 
 ---
 
