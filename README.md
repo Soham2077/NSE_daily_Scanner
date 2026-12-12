@@ -27,6 +27,7 @@ Because *"I'll exit with discipline"* is the biggest cap in human history, the b
 - `/sl RELIANCE 1240` — Manually move your stop-loss when you think you have main-character market intuition. 🧠
 - `/holdings` — Live P&L reality check + days held (spoiler: green = *"we're so back"*, red = *"it's so over"*). 📊
 - `/sold RELIANCE 1350` — Actually secured the bag instead of screenshotting unrealized gains. Ate and left no crumbs. 💰
+- `/analyze RELIANCE` (or `/analyse`) — Instant 12-point stock vibe check (🟢/🟡/🔴 flags, no market-cap spoilers), quarterly profit bar chart, and an `INVEST / WATCH / DO NOT INVEST` verdict before you FOMO buy. 🔬
 - `/start` / `/stop` / `/help` — Subscribe to the chaos, mute the bot when you're in denial, or read the manual. 🙈
 
 **Anti-Bagholder Tech (Built for Emotional Damage Prevention):**
