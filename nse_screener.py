@@ -333,17 +333,22 @@ def broadcast_telegram(html_message, user_ids):
         send_telegram(html_message, chat_id=uid)
 
 
-def fetch_tv_universe():
+ANALYZE_FIELDS = FIELDS + ["description"]
+
+
+def fetch_tv_universe(apply_mcap_filter=True, columns=None):
+    cols = columns or FIELDS
+    filters = [{"left": "type", "operation": "equal", "right": "stock"}]
+    if apply_mcap_filter:
+        filters.insert(0, {"left": "market_cap_basic", "operation": "greater", "right": MIN_MCAP_CR * 1e7})
+
     url = "https://scanner.tradingview.com/india/scan"
     payload = {
-        "filter": [
-            {"left": "market_cap_basic", "operation": "greater", "right": MIN_MCAP_CR * 1e7},
-            {"left": "type", "operation": "equal", "right": "stock"},
-        ],
+        "filter": filters,
         "options": {"lang": "en"},
         "markets": ["india"],
         "symbols": {"query": {"types": []}, "tickers": []},
-        "columns": FIELDS,
+        "columns": cols,
         "sort": {"sortBy": "market_cap_basic", "sortOrder": "desc"},
         "range": [0, 2500],
     }
@@ -359,8 +364,78 @@ def fetch_tv_universe():
     rows = []
     for item in raw.get("data", []):
         if item.get("s", "").startswith("NSE:"):
-            rows.append(dict(zip(FIELDS, item.get("d", []))))
+            rows.append(dict(zip(cols, item.get("d", []))))
     return rows
+
+
+def compute_sector_medians(universe):
+    sector_buckets = {}
+    for r in universe:
+        sec = r.get("sector") or "Unknown"
+        perf = r.get("Perf.3M")
+        if is_num(perf):
+            sector_buckets.setdefault(sec, []).append(perf)
+    return {sec: statistics.median(vals) for sec, vals in sector_buckets.items()}
+
+
+def resolve_nse_stock_for_analysis(query, full_universe=None):
+    """
+    Resolves an NSE ticker or company name for /analyze without enforcing MIN_MCAP_CR.
+    Returns (row_dict_or_None, full_universe_list_or_None).
+    """
+    raw_query = (query or "").strip()
+    if not raw_query:
+        return None, full_universe
+
+    sym = clean_symbol(raw_query)
+    if sym and " " not in raw_query:
+        try:
+            url = "https://scanner.tradingview.com/india/scan"
+            payload = {
+                "symbols": {"tickers": [f"NSE:{sym}"]},
+                "columns": ANALYZE_FIELDS,
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={**HEADERS, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            for item in raw.get("data", []):
+                vals = item.get("d", [])
+                if item.get("s") == f"NSE:{sym}" and vals:
+                    row = dict(zip(ANALYZE_FIELDS, vals))
+                    if row.get("name"):
+                        return row, full_universe
+        except Exception:
+            pass
+
+    if full_universe is None:
+        full_universe = fetch_tv_universe(apply_mcap_filter=False, columns=ANALYZE_FIELDS)
+
+    q_upper = raw_query.upper()
+    q_norm = re.sub(r"[^A-Z0-9]", "", q_upper)
+
+    if sym:
+        for row in full_universe:
+            if (row.get("name") or "").upper() == sym:
+                return row, full_universe
+
+    for row in full_universe:
+        desc = (row.get("description") or "").upper()
+        name = (row.get("name") or "").upper()
+        if desc == q_upper or (q_norm and re.sub(r"[^A-Z0-9]", "", desc) == q_norm):
+            return row, full_universe
+
+    for row in full_universe:
+        desc = (row.get("description") or "").upper()
+        name = (row.get("name") or "").upper()
+        if q_upper in desc or (sym and sym in name):
+            return row, full_universe
+
+    return None, full_universe
 
 
 def fetch_live_prices_batch(symbols):
@@ -516,6 +591,7 @@ def get_help_message():
         "• <code>/sold RELIANCE 1350</code> — Close position &amp; stop tracking\n"
         "• <code>/sl RELIANCE 1240</code> — Manually update your stop-loss\n"
         "• <code>/holdings</code> — View your live P&amp;L, stop-loss &amp; days held\n"
+        "• <code>/analyze RELIANCE</code> (or <code>/analyse</code>) — 12-point check, profit graph &amp; verdict\n"
         "• <code>/start</code> — Subscribe to all alerts\n"
         "• <code>/stop</code> — Mute alerts\n\n"
         "<b>Automatic Exit Protection (2–3 Month Swings):</b>\n"
@@ -556,6 +632,7 @@ def process_telegram_commands(portfolio, dt_ist):
 
     today_str = dt_ist.strftime("%Y-%m-%d")
     changed = False
+    analyze_ctx = {"universe": None, "sector_median": None, "regime": None}
 
     for upd in updates:
         upd_id = upd.get("update_id")
@@ -809,6 +886,64 @@ def process_telegram_commands(portfolio, dt_ist):
                 )
             send_telegram("\n".join(lines), chat_id=chat_id)
 
+        elif cmd in ("/analyze", "/analyse"):
+            query = " ".join(parts[1:]).strip()
+            if not query:
+                send_telegram(
+                    "⚠️ Usage: <code>/analyze SYMBOL</code> (or <code>/analyse SYMBOL</code>)\n"
+                    "Example: <code>/analyze RELIANCE</code>",
+                    chat_id=chat_id,
+                )
+                continue
+
+            try:
+                row, analyze_ctx["universe"] = resolve_nse_stock_for_analysis(
+                    query, analyze_ctx["universe"]
+                )
+            except Exception:
+                send_telegram(
+                    "⚠️ Unable to reach NSE market data right now. Please try again shortly.",
+                    chat_id=chat_id,
+                )
+                continue
+
+            if not row:
+                send_telegram(
+                    f"⚠️ Couldn't find an NSE stock matching <code>{html.escape(query)}</code>. "
+                    "Try the exact NSE ticker (e.g. <code>/analyze RELIANCE</code>).",
+                    chat_id=chat_id,
+                )
+                continue
+
+            if analyze_ctx["sector_median"] is None:
+                if analyze_ctx["universe"] is None:
+                    try:
+                        analyze_ctx["universe"] = fetch_tv_universe(
+                            apply_mcap_filter=False, columns=ANALYZE_FIELDS
+                        )
+                    except Exception:
+                        analyze_ctx["universe"] = []
+                analyze_ctx["sector_median"] = compute_sector_medians(analyze_ctx["universe"])
+
+            if analyze_ctx["regime"] is None:
+                try:
+                    analyze_ctx["regime"] = fetch_market_regime()
+                except Exception:
+                    analyze_ctx["regime"] = {
+                        "nifty_3m": None,
+                        "vix": None,
+                        "label": "⚪ NEUTRAL",
+                        "html_line": "Regime: <b>⚪ NEUTRAL</b> | Market data N/A",
+                        "plain": "⚪ NEUTRAL | Market data N/A",
+                    }
+
+            report_html = build_stock_analysis_message(
+                row,
+                dt_ist,
+                analyze_ctx["sector_median"],
+                analyze_ctx["regime"],
+            )
+            send_telegram(report_html, chat_id=chat_id)
         else:
             send_telegram(
                 f"❓ Unknown command <code>{html.escape(cmd)}</code>.\nSend <code>/help</code> to see available commands.",
@@ -1214,14 +1349,13 @@ def check_breakout_candle_quality(latest_candle, prev_close=None):
     return True, range_pos_pct, "ok"
 
 
-def check_quarterly_profit_consistency(symbol):
+def fetch_quarterly_profit_details(symbol, log_errors=True):
     """
-    Rules:
-    1. Fetch last 4 quarters of Net Income from Yahoo Finance fundamentals-timeseries.
-    2. Reject immediately if ANY single quarter is <= 0 (loss or zero).
-    3. Compute raw annual quarterly average from the last 4 quarters (or 3 if only 3 exist).
-    4. Exclude exceptional outlier quarters (> +40% above raw average) and recompute adjusted average.
-    5. Verify each of the latest 3 quarters is profitable (> 0) and >= (adjusted average * 0.80).
+    Fetches last 4 quarters of Net Income from Yahoo Finance fundamentals-timeseries
+    and evaluates the 3Q profit consistency rule:
+    - Any single quarter <= 0 fails immediately.
+    - Exclude outlier quarters (> +40% above raw 4Q avg) to compute adjusted avg.
+    - Latest 3 quarters must be > 0 and >= (adjusted average * 0.80).
     """
     now_ts = int(time.time())
     start_ts = now_ts - int(2.2 * 365 * 86400)
@@ -1245,8 +1379,16 @@ def check_quarterly_profit_consistency(symbol):
             last_err = e
 
     if data is None:
-        print(f"  [3Q fetch error] {symbol}: {last_err}")
-        return False
+        if log_errors:
+            print(f"  [3Q fetch error] {symbol}: {last_err}")
+        return {
+            "ok": False,
+            "quarters": [],
+            "raw_avg": None,
+            "adj_avg": None,
+            "floor_val": None,
+            "reason": "quarterly profit data unavailable",
+        }
 
     results = data.get("timeseries", {}).get("result", [])
     series_map = {}
@@ -1262,28 +1404,405 @@ def check_quarterly_profit_consistency(symbol):
                     if dt and is_num(val):
                         pts[dt] = float(val)
                 if pts:
-                    series_map[key] = [v for _, v in sorted(pts.items())]
+                    series_map[key] = sorted(pts.items())
 
-    quarters = series_map.get("quarterlyNetIncome") or series_map.get("quarterlyNetIncomeCommonStockholders")
-    if not quarters or len(quarters) < 3:
-        print(f"  [3Q skipped] {symbol}: fewer than 3 quarters found")
-        return False
+    quarters_all = (
+        series_map.get("quarterlyNetIncome")
+        or series_map.get("quarterlyNetIncomeCommonStockholders")
+        or []
+    )
+    if len(quarters_all) < 3:
+        if log_errors:
+            print(f"  [3Q skipped] {symbol}: fewer than 3 quarters found")
+        return {
+            "ok": False,
+            "quarters": quarters_all,
+            "raw_avg": None,
+            "adj_avg": None,
+            "floor_val": None,
+            "reason": "fewer than 3 quarters available",
+        }
 
-    q_year = quarters[-4:] if len(quarters) >= 4 else quarters[-3:]
-    if any(q <= 0 for q in q_year):
-        return False
+    q_pairs = quarters_all[-4:] if len(quarters_all) >= 4 else quarters_all[-3:]
+    q_vals = [v for _, v in q_pairs]
 
-    raw_avg = sum(q_year) / len(q_year)
-    if raw_avg <= 0:
-        return False
+    raw_avg = sum(q_vals) / len(q_vals)
+    if any(v <= 0 for v in q_vals):
+        return {
+            "ok": False,
+            "quarters": q_pairs,
+            "raw_avg": raw_avg,
+            "adj_avg": None,
+            "floor_val": None,
+            "reason": "loss or zero profit in last 4Q",
+        }
 
     outlier_cap = raw_avg * (1.0 + Q_OUTLIER_ABOVE_PCT / 100.0)
-    normal_quarters = [q for q in q_year if q <= outlier_cap]
+    normal_quarters = [v for v in q_vals if v <= outlier_cap]
     adj_avg = (sum(normal_quarters) / len(normal_quarters)) if normal_quarters else raw_avg
-
     floor_val = adj_avg * (1.0 - Q_MAX_DROP_PCT / 100.0)
-    last_3 = q_year[-3:]
-    return all(q > 0 and q >= floor_val for q in last_3)
+    last_3 = q_vals[-3:]
+    ok = all(v > 0 and v >= floor_val for v in last_3)
+    return {
+        "ok": ok,
+        "quarters": q_pairs,
+        "raw_avg": raw_avg,
+        "adj_avg": adj_avg,
+        "floor_val": floor_val,
+        "reason": "consistent" if ok else f"recent Q >{int(Q_MAX_DROP_PCT)}% below adj avg",
+    }
+
+
+def check_quarterly_profit_consistency(symbol):
+    return fetch_quarterly_profit_details(symbol, log_errors=True)["ok"]
+
+
+def format_quarter_label(as_of_date):
+    try:
+        d = datetime.date.fromisoformat(as_of_date[:10])
+        return d.strftime("%b'%y")
+    except Exception:
+        return (as_of_date or "?")[:7]
+
+
+def format_crore_value(val_cr):
+    if abs(val_cr) >= 100:
+        return f"₹{val_cr:,.0f} Cr"
+    return f"₹{val_cr:,.1f} Cr"
+
+
+def format_profit_bar_chart(quarters):
+    """Renders an inline Unicode monospace bar chart of quarterly Net Income in ₹ Cr."""
+    if not quarters:
+        return "<i>Quarterly profit history unavailable.</i>"
+
+    q_cr = [(format_quarter_label(dt), val / 1e7) for dt, val in quarters]
+    max_pos = max((v for _, v in q_cr if v > 0), default=0.0)
+    width = 10
+    lines = []
+    for label, val_cr in q_cr:
+        if val_cr <= 0:
+            bar = "🔻 LOSS   "
+        elif max_pos > 0:
+            filled = max(1, int(round((val_cr / max_pos) * width)))
+            bar = ("█" * filled) + ("░" * (width - filled))
+        else:
+            bar = "░" * width
+        lines.append(f"{label:<6} {bar} {format_crore_value(val_cr)}")
+    return "<pre>" + html.escape("\n".join(lines), quote=False) + "</pre>"
+
+
+def _analysis_mode_for_time(dt_ist, last_bar_date):
+    today_str = dt_ist.strftime("%Y-%m-%d")
+    if dt_ist.weekday() < 5 and last_bar_date == today_str:
+        mins = dt_ist.hour * 60 + dt_ist.minute
+        if (9 * 60 + 15) <= mins < (15 * 60 + 30):
+            return "intraday"
+    return "final"
+
+
+def evaluate_stock_analysis(row, dt_ist, sector_median, regime):
+    """
+    Evaluates all 12 screener checks (excluding Market Cap) for /analyze,
+    returning a structured analysis dict with flagged stats, profit chart data, and verdict.
+    """
+    sym = row.get("name") or "?"
+    desc = (row.get("description") or "").strip()
+    sec = row.get("sector") or "Unknown"
+
+    ni_fy = row.get("net_income_fy")
+    ni_ttm = row.get("net_income_ttm")
+    ebit = row.get("ebit_ttm")
+    ebitda = row.get("ebitda_ttm")
+    assets = row.get("total_assets_fq")
+    curr_liab = row.get("total_current_liabilities_fq")
+    roe = row.get("return_on_equity")
+    de = row.get("debt_to_equity_fq")
+    cfo = row.get("cash_f_operating_activities_ttm")
+    if cfo is None:
+        cfo = row.get("cash_f_operating_activities_fy")
+
+    close = row.get("close")
+    high_52w = row.get("price_52_week_high")
+    ema20 = row.get("EMA20")
+    sma50 = row.get("SMA50")
+    sma200 = row.get("SMA200")
+    rsi_14 = row.get("RSI")
+    rsi_1w = row.get("RSI|1W")
+    perf_3m = row.get("Perf.3M")
+
+    # 1. ROCE %
+    roce = None
+    if is_num(ebit, assets, curr_liab) and (assets - curr_liab) > 0:
+        roce = (ebit / (assets - curr_liab)) * 100.0
+    if is_num(roce):
+        roce_flag = "🟢" if roce > MIN_ROCE else ("🟡" if roce >= 10.0 else "🔴")
+        roce_val = f"{roce:.1f}% (min &gt;{MIN_ROCE:.0f}%)"
+    else:
+        roce_flag, roce_val = "🔴", "N/A (min &gt;15%)"
+
+    # 2. ROE %
+    if is_num(roe):
+        roe_flag = "🟢" if roe > MIN_ROE else ("🟡" if roe >= 10.0 else "🔴")
+        roe_val = f"{roe:.1f}% (min &gt;{MIN_ROE:.0f}%)"
+    else:
+        roe_flag, roe_val = "🔴", "N/A (min &gt;15%)"
+
+    # 3. CFO / EBITDA %
+    cfo_ebitda = None
+    if is_num(cfo, ebitda) and ebitda > 0:
+        cfo_ebitda = (cfo / ebitda) * 100.0
+    if is_num(cfo_ebitda):
+        cfo_flag = "🟢" if cfo_ebitda > MIN_CFO_EBITDA else ("🟡" if cfo_ebitda >= 50.0 else "🔴")
+        cfo_val = f"{cfo_ebitda:.1f}% (min &gt;{MIN_CFO_EBITDA:.0f}%)"
+    else:
+        cfo_flag, cfo_val = "🔴", "N/A (min &gt;70%)"
+
+    # 4. Debt / Equity
+    if is_num(de):
+        de_flag = "🟢" if de < MAX_DEBT_EQ else ("🟡" if de <= 1.0 else "🔴")
+        de_val = f"{de:.2f} (max &lt;{MAX_DEBT_EQ:.1f})"
+    else:
+        de_flag, de_val = "🔴", "N/A (max &lt;0.5)"
+
+    # 5. Profits & 3Q Consistency
+    q_details = fetch_quarterly_profit_details(sym, log_errors=False)
+    q_pairs = q_details["quarters"]
+    q_all_pos = len(q_pairs) >= 3 and all(v > 0 for _, v in q_pairs)
+    fy_ttm_pos = is_num(ni_fy, ni_ttm) and ni_fy > 0 and ni_ttm > 0
+    ttm_txt = format_crore_value(ni_ttm / 1e7) if is_num(ni_ttm) else "N/A"
+    if fy_ttm_pos and q_details["ok"]:
+        prof_flag = "🟢"
+        prof_val = f"TTM {ttm_txt} | 3Q consistent"
+    elif (fy_ttm_pos or (not is_num(ni_fy, ni_ttm))) and q_all_pos:
+        prof_flag = "🟡"
+        prof_val = f"TTM {ttm_txt} | {html.escape(q_details['reason'])}"
+    else:
+        prof_flag = "🔴"
+        prof_val = f"TTM {ttm_txt} | {html.escape(q_details['reason'])}"
+
+    # 6. 52W High Dist %
+    dist_52w = ((close - high_52w) / high_52w) * 100.0 if is_num(close, high_52w) and high_52w > 0 else None
+    if is_num(dist_52w):
+        if DIST_52W_MIN <= dist_52w <= DIST_52W_MAX:
+            h52_flag = "🟢"
+        elif -12.0 <= dist_52w < DIST_52W_MIN:
+            h52_flag = "🟡"
+        else:
+            h52_flag = "🔴"
+        h52_val = f"{dist_52w:+.1f}% (ideal {DIST_52W_MIN:+.0f}% to {DIST_52W_MAX:+.0f}%)"
+    else:
+        h52_flag, h52_val = "🔴", "N/A"
+
+    # 7. 50-DMA Dist %
+    dist_50dma = ((close - sma50) / sma50) * 100.0 if is_num(close, sma50) and sma50 > 0 else None
+    if is_num(dist_50dma):
+        if DIST_50DMA_MIN <= dist_50dma <= DIST_50DMA_MAX:
+            d50_flag = "🟢"
+        elif (-3.0 <= dist_50dma < DIST_50DMA_MIN) or (DIST_50DMA_MAX < dist_50dma <= 15.0):
+            d50_flag = "🟡"
+        else:
+            d50_flag = "🔴"
+        d50_val = f"{dist_50dma:+.1f}% (ideal {DIST_50DMA_MIN:.0f}% to +{DIST_50DMA_MAX:.0f}%)"
+    else:
+        d50_flag, d50_val = "🔴", "N/A"
+
+    # 8. Trend (20-EMA & 200-SMA)
+    above_20 = (close > ema20) if is_num(close, ema20) else None
+    above_200 = (close > sma200) if is_num(close, sma200) else None
+    if above_20 is True and above_200 is True:
+        trend_flag, trend_val = "🟢", "Above 20-EMA &amp; 200-SMA"
+    elif above_20 is True or above_200 is True:
+        t20 = "&gt;20EMA" if above_20 else "&lt;20EMA"
+        t200 = "&gt;200SMA" if above_200 else "&lt;200SMA"
+        trend_flag, trend_val = "🟡", f"{t20}, {t200}"
+    else:
+        trend_flag, trend_val = "🔴", "Below 20-EMA &amp; 200-SMA" if (above_20 is False or above_200 is False) else "N/A"
+
+    # 9. Daily RSI (14D)
+    if is_num(rsi_14):
+        if RSI_DAILY_MIN <= rsi_14 <= RSI_DAILY_MAX:
+            rsi_d_flag = "🟢"
+        elif (45.0 <= rsi_14 < RSI_DAILY_MIN) or (RSI_DAILY_MAX < rsi_14 <= 75.0):
+            rsi_d_flag = "🟡"
+        else:
+            rsi_d_flag = "🔴"
+        rsi_d_val = f"{rsi_14:.1f} (ideal {RSI_DAILY_MIN:.0f}–{RSI_DAILY_MAX:.0f})"
+    else:
+        rsi_d_flag, rsi_d_val = "🔴", "N/A"
+
+    # 10. Weekly RSI (1W)
+    if is_num(rsi_1w):
+        if rsi_1w < RSI_WEEKLY_MAX:
+            rsi_w_flag = "🟢"
+        elif rsi_1w <= 80.0:
+            rsi_w_flag = "🟡"
+        else:
+            rsi_w_flag = "🔴"
+        rsi_w_val = f"{rsi_1w:.1f} (max &lt;{RSI_WEEKLY_MAX:.0f})"
+    else:
+        rsi_w_flag, rsi_w_val = "🔴", "N/A"
+
+    # 11. 3M Relative Strength (vs Sector Median & Nifty 50)
+    sec_3m = sector_median.get(sec) if sector_median else None
+    nifty_3m = regime.get("nifty_3m") if regime else None
+    if is_num(perf_3m):
+        beats_sec = (perf_3m > sec_3m) if is_num(sec_3m) else None
+        beats_nifty = (perf_3m > nifty_3m) if is_num(nifty_3m) else None
+        checks = [x for x in (beats_sec, beats_nifty) if x is not None]
+        if checks and all(checks):
+            rs_flag = "🟢"
+        elif any(checks):
+            rs_flag = "🟡"
+        else:
+            rs_flag = "🔴"
+        sec_str = f"{sec_3m:+.1f}%" if is_num(sec_3m) else "N/A"
+        nif_str = f"{nifty_3m:+.1f}%" if is_num(nifty_3m) else "N/A"
+        rs_val = f"{perf_3m:+.1f}% (Sec {sec_str}, Nifty {nif_str})"
+    else:
+        rs_flag, rs_val = "🔴", "N/A"
+
+    # 12. Volume & Breakout Candle Quality
+    vol_flag = "🔴"
+    vol_val = "Volume/candle data unavailable"
+    try:
+        vols, latest_candle, prev_close, last_bar_date, quote_dt_ist = fetch_yahoo_history(
+            f"{sym}.NS", range_str="2mo"
+        )
+        if len(vols) >= 22:
+            today_vol = vols[-1]
+            avg_20d_vol = sum(vols[-21:-1]) / 20.0
+            raw_vol_ratio = today_vol / avg_20d_vol if avg_20d_vol > 0 else 0.0
+            vol_mode = _analysis_mode_for_time(dt_ist, last_bar_date)
+            eff_vol_ratio, pace_vol_ratio = compute_volume_metrics(
+                raw_vol_ratio, vol_mode, dt_ist, last_bar_date, quote_dt_ist
+            )
+            candle_ok, candle_pos_pct, candle_reason = check_breakout_candle_quality(
+                latest_candle, prev_close
+            )
+            vol_txt = (
+                f"{raw_vol_ratio:.2f}x (Pace {pace_vol_ratio:.2f}x)"
+                if pace_vol_ratio is not None
+                else f"{raw_vol_ratio:.2f}x"
+            )
+            candle_txt = f"Green {candle_pos_pct}% range" if candle_ok else html.escape(candle_reason)
+            if eff_vol_ratio >= MIN_VOL_MULT and candle_ok:
+                vol_flag = "🟢"
+            elif (eff_vol_ratio >= FALLBACK_VOL_MULT and candle_ok) or (eff_vol_ratio >= MIN_VOL_MULT):
+                vol_flag = "🟡"
+            else:
+                vol_flag = "🔴"
+            vol_val = f"{vol_txt} | {candle_txt}"
+        else:
+            vol_val = "Fewer than 22 volume sessions"
+    except Exception:
+        pass
+
+    stats = [
+        {"flag": roce_flag, "name": "ROCE", "value": roce_val},
+        {"flag": roe_flag, "name": "ROE", "value": roe_val},
+        {"flag": cfo_flag, "name": "CFO / EBITDA", "value": cfo_val},
+        {"flag": de_flag, "name": "Debt / Equity", "value": de_val},
+        {"flag": prof_flag, "name": "Profits &amp; 3Q", "value": prof_val},
+        {"flag": h52_flag, "name": "52W High Dist", "value": h52_val},
+        {"flag": d50_flag, "name": "50-DMA Dist", "value": d50_val},
+        {"flag": trend_flag, "name": "Trend (20EMA/200SMA)", "value": trend_val},
+        {"flag": rsi_d_flag, "name": "Daily RSI (14D)", "value": rsi_d_val},
+        {"flag": rsi_w_flag, "name": "Weekly RSI (1W)", "value": rsi_w_val},
+        {"flag": rs_flag, "name": "3M Rel. Strength", "value": rs_val},
+        {"flag": vol_flag, "name": "Volume &amp; Candle", "value": vol_val},
+    ]
+
+    verdict, verdict_reason = compute_analysis_verdict(stats, regime)
+    return {
+        "symbol": sym,
+        "description": desc,
+        "sector": sec,
+        "close": close,
+        "earnings_warn": get_earnings_warning(row.get("earnings_release_next_date"), dt_ist),
+        "stats": stats,
+        "quarters": q_pairs,
+        "verdict": verdict,
+        "verdict_reason": verdict_reason,
+    }
+
+
+def compute_analysis_verdict(stats, regime):
+    """
+    Rule-based Final Verdict aligned with the screener:
+    - INVEST: Core fundamentals/profits (0..4) all green, trend/RS/momentum (5..10) have no red,
+              volume/candle (11) is green (1.5x+ & green top-30% candle), and VIX <= 22.
+    - WATCH: Core quality has no red, long-term trend & RS are not red, waiting on volume/entry/VIX.
+    - DO NOT INVEST: Core fundamentals/profits fail, broken trend, or weak relative strength.
+    """
+    fund_flags = [s["flag"] for s in stats[:5]]
+    tech_flags = [s["flag"] for s in stats[5:11]]
+    vol_flag = stats[11]["flag"]
+    vix = (regime or {}).get("vix")
+    vix_defensive = is_num(vix) and vix > VIX_DEFENSIVE_LEVEL
+
+    if "🔴" in fund_flags:
+        failed = [s["name"] for s in stats[:5] if s["flag"] == "🔴"]
+        return "🔴 DO NOT INVEST", f"Core fundamental/profit check failed ({', '.join(failed)})."
+
+    if stats[7]["flag"] == "🔴" or stats[6]["flag"] == "🔴" or stats[10]["flag"] == "🔴":
+        failed = [s["name"] for s in (stats[6], stats[7], stats[10]) if s["flag"] == "🔴"]
+        return "🔴 DO NOT INVEST", f"Trend or relative strength is broken ({', '.join(failed)})."
+
+    if all(f == "🟢" for f in fund_flags) and "🔴" not in tech_flags and vol_flag == "🟢" and not vix_defensive:
+        return "🟢 INVEST", "Fundamentals, 3Q profits, trend, relative strength, and 1.5x+ breakout volume all align."
+
+    if "🔴" not in tech_flags or sum(1 for s in stats if s["flag"] != "🔴") >= 9:
+        reasons = []
+        if vol_flag != "🟢":
+            reasons.append("awaiting 1.5x+ green breakout volume")
+        if vix_defensive:
+            reasons.append(f"India VIX is defensive ({vix:.1f} &gt; {VIX_DEFENSIVE_LEVEL:.0f})")
+        for s in stats[5:11]:
+            if s["flag"] != "🟢":
+                reasons.append(f"{s['name']} not ideal")
+        if not reasons:
+            reasons.append("one or more borderline fundamental metrics")
+        return "🟡 WATCH", "Quality &amp; structure look decent, but hold off: " + "; ".join(reasons[:3]) + "."
+
+    return "🔴 DO NOT INVEST", "Too many technical/momentum checks are out of range right now."
+
+
+def build_stock_analysis_message(row, dt_ist, sector_median, regime):
+    analysis = evaluate_stock_analysis(row, dt_ist, sector_median, regime)
+    sym = html.escape(analysis["symbol"])
+    desc = html.escape(analysis["description"])
+    sec = html.escape(analysis["sector"])
+    price_str = f"₹{analysis['close']:,.2f}" if is_num(analysis["close"]) else "N/A"
+    title = f"🔬 <b>{sym}</b>" + (f" — {desc}" if desc else "")
+
+    lines = [
+        title,
+        f"Price: <b>{price_str}</b> | Sector: <i>{sec}</i>",
+        "",
+        "<b>12-Point Technical &amp; Fundamental Check:</b>",
+    ]
+    for idx, s in enumerate(analysis["stats"], 1):
+        lines.append(f"{s['flag']} <b>{idx}. {s['name']}:</b> {s['value']}")
+
+    lines.append("")
+    lines.append("<b>Quarterly Net Profit Trend (₹ Cr):</b>")
+    lines.append(format_profit_bar_chart(analysis["quarters"]))
+
+    if analysis["earnings_warn"]:
+        lines.append(f"⚠️ <b>Gap-Risk Notice:</b> {html.escape(analysis['earnings_warn'])}")
+    if regime and regime.get("html_line"):
+        lines.append(regime["html_line"])
+
+    green_cnt = sum(1 for s in analysis["stats"] if s["flag"] == "🟢")
+    yellow_cnt = sum(1 for s in analysis["stats"] if s["flag"] == "🟡")
+    red_cnt = sum(1 for s in analysis["stats"] if s["flag"] == "🔴")
+    lines.append("")
+    lines.append(
+        f"<b>Final Verdict: {analysis['verdict']}</b> ({green_cnt}🟢 / {yellow_cnt}🟡 / {red_cnt}🔴)\n"
+        f"{analysis['verdict_reason']}"
+    )
+    return "\n".join(lines)
 
 
 def format_stock_lines(rows, upgraded_symbols=None):
@@ -1599,14 +2118,7 @@ def run_screener():
         f"1/4 Fetching NSE ₹{MIN_MCAP_CR:,} Cr+ universe..."
     )
     universe = fetch_tv_universe()
-
-    sector_buckets = {}
-    for r in universe:
-        sec = r.get("sector") or "Unknown"
-        perf = r.get("Perf.3M")
-        if is_num(perf):
-            sector_buckets.setdefault(sec, []).append(perf)
-    sector_median = {sec: statistics.median(vals) for sec, vals in sector_buckets.items()}
+    sector_median = compute_sector_medians(universe)
 
     shortlist = []
     for r in universe:
