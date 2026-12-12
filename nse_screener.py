@@ -599,8 +599,8 @@ def get_help_message():
         f"• Breakeven lock: SL moves to buy price at +{int(BREAKEVEN_TRIGGER_PCT)}% gain\n"
         f"• Profit trail: Trails -{int(TRAIL_PULLBACK_PCT)}% below peak (or &lt;20EMA) after +{int(TRAIL_TRIGGER_PCT)}% gain\n"
         f"• Emergency intraday alert: Fires every 15m if price drops {int(EMERGENCY_BELOW_SL_PCT)}%+ below SL\n"
-        f"• 3-month review: Reminds you at {SWING_REVIEW_DAYS} days held\n\n"
-        "<i>Note: Commands are processed on each scheduled run (every 15m during market hours + 3:35 PM).</i>"
+        f"• Post-3M pullback exit: After {SWING_REVIEW_DAYS}+ days, lets winners run until a profit-scaled pullback occurs\n\n"
+        "<i>Note: Commands are processed 24/7 (including weekends) on scheduled runs.</i>"
     )
 
 
@@ -1026,6 +1026,20 @@ def format_intraday_emergency_block(alerts):
     return "".join(lines)
 
 
+def get_post_3m_pullback_rule(peak_gain_pct):
+    """
+    Returns (max_pullback_pct, ma_label) scaled by peak profit for holdings >= SWING_REVIEW_DAYS:
+    - >= +25% peak gain: tighter 6.0% pullback or < 20-EMA to protect big gains
+    - +10% to < +25% peak gain: 8.0% pullback or < 20-EMA
+    - < +10% peak gain: 5.0% pullback or < 50-DMA
+    """
+    if peak_gain_pct >= 25.0:
+        return 6.0, "20-EMA"
+    if peak_gain_pct >= 10.0:
+        return 8.0, "20-EMA"
+    return 5.0, "50-DMA"
+
+
 def evaluate_final_holdings(portfolio, dt_ist):
     """
     3:35 PM full daily evaluation across all active users' holdings.
@@ -1114,14 +1128,23 @@ def evaluate_final_holdings(portfolio, dt_ist):
                 action = "🛑 SELL — Stop-Loss Hit"
                 reason = f"Closed at/below SL ₹{sl} ({h.get('sl_source', 'auto')})"
             elif days_held >= SWING_REVIEW_DAYS:
-                trend_bits = []
-                if is_num(ema20):
-                    trend_bits.append("above 20EMA" if close > ema20 else "below 20EMA")
-                if is_num(sma50):
-                    trend_bits.append("above 50DMA" if close > sma50 else "below 50DMA")
-                trend_str = ", ".join(trend_bits) if trend_bits else "review trend"
-                action = f"🗓️ 3-MONTH REVIEW ({days_held}d)"
-                reason = f"Target horizon reached ({trend_str}; Peak +{peak_gain_pct:.1f}%)"
+                max_pb_pct, ma_label = get_post_3m_pullback_rule(peak_gain_pct)
+                drawdown_pct = ((new_peak - close) / new_peak) * 100.0 if new_peak > 0 else 0.0
+                ma_val = ema20 if ma_label == "20-EMA" else sma50
+                below_ma = is_num(ma_val) and close < ma_val
+                pb_hit = drawdown_pct >= max_pb_pct
+
+                if pb_hit or below_ma:
+                    pb_reasons = []
+                    if pb_hit:
+                        pb_reasons.append(f"-{drawdown_pct:.1f}% pullback from peak ₹{new_peak} (limit -{max_pb_pct:.0f}%)")
+                    if below_ma:
+                        pb_reasons.append(f"closed below {ma_label} (₹{ma_val:.2f})")
+                    action = f"📉 SELL — Post-3M Pullback ({days_held}d)"
+                    reason = (
+                        f"Held {days_held}d (&gt;3 months; peak +{peak_gain_pct:.1f}%) — "
+                        + " &amp; ".join(pb_reasons)
+                    )
 
             if action:
                 triggers.append({
