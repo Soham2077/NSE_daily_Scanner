@@ -1341,8 +1341,9 @@ def fetch_yahoo_history(symbol, range_str="2mo"):
 def check_breakout_candle_quality(latest_candle, prev_close=None):
     """
     Verifies buyer control on breakout/coiled volume days:
-    1. Green candle: Close > Open (or flat upper-circuit lock above previous close).
-    2. Upper-wick filter: Close sits in the top 30% of the daily High-Low range (>= 0.70).
+    1. Positive day close: Close > previous close (blocks gap-down crashes).
+    2. Green candle: Close > Open (or flat upper-circuit lock above previous close).
+    3. Upper-wick filter: Close sits in the top 30% of the daily High-Low range (>= 0.70).
     Returns (passed: bool, range_pos_pct: int, reason: str).
     """
     if not latest_candle:
@@ -1358,6 +1359,13 @@ def check_breakout_candle_quality(latest_candle, prev_close=None):
 
     range_pos = (c - l) / span
     range_pos_pct = int(round(range_pos * 100))
+
+    if prev_close is not None and c <= prev_close:
+        return (
+            False,
+            range_pos_pct,
+            f"gap-down/flat close (C={c:.2f} <= Prev={prev_close:.2f})",
+        )
 
     if REQUIRE_GREEN_CANDLE and c <= o:
         return False, range_pos_pct, f"red/doji candle (C={c:.2f} <= O={o:.2f})"
